@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LoopE Studio — 512-dim Merged LoopeDb GUI</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #182032;
+      --border: #253047;
+      --text: #e6edf7;
+      --muted: #8b9bb8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.15);
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.15);
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: 56px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      font-size: 15px;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 12px var(--accent);
+    }
+
+    .status-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .pill.ok { background: var(--green-soft); color: var(--green); border-color: rgba(52,211,153,0.35); }
+    .pill.warn { background: var(--amber-soft); color: var(--amber); border-color: rgba(251,191,36,0.35); }
+    .pill.err { background: var(--rose-soft); color: var(--rose); border-color: rgba(251,113,133,0.35); }
+    .pill.info { background: var(--accent-soft); color: var(--accent); border-color: rgba(56,189,248,0.35); }
+    .pill.style { background: var(--violet-soft); color: var(--violet); border-color: rgba(167,139,250,0.35); }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 320px 1fr 390px;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 16px;
+      gap: 14px;
+    }
+
+    .pane-left {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+    }
+
+    .pane-center {
+      background: var(--bg);
+      padding: 0;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      overflow: hidden;
+    }
+
+    .pane-right {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+    }
+
+    .card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+    }
+
+    .field-val {
+      font-family: var(--mono);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    input[type="text"], input[type="number"], textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: var(--sans);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    input[type="text"]:focus, input[type="number"]:focus, textarea:focus {
+      border-color: var(--accent);
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    button {
+      cursor: pointer;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 7px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      transition: all 0.15s;
+    }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    button.primary {
+      background: var(--accent);
+      color: #06131f;
+      border-color: var(--accent);
+    }
+    button.primary:hover { filter: brightness(1.1); color: #06131f; }
+    button.chip {
+      padding: 4px 9px;
+      font-size: 11px;
+      border-radius: 999px;
+      background: var(--panel-2);
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .quick-bar {
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(18, 24, 38, 0.7);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .chat-log {
+      overflow-y: auto;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .empty-state {
+      margin: auto;
+      text-align: center;
+      color: var(--muted);
+      max-width: 460px;
+    }
+
+    .msg {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 14px 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--panel);
+      cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    .msg.selected { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.25); }
+    .msg-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .msg-query {
+      font-weight: 600;
+      color: var(--accent);
+      font-size: 13px;
+    }
+    .msg-body {
+      font-size: 14px;
+      color: var(--text);
+      white-space: pre-wrap;
+      line-height: 1.6;
+    }
+    .msg-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .composer {
+      padding: 14px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+    }
+    .composer textarea {
+      resize: none;
+      min-height: 44px;
+      max-height: 110px;
+    }
+
+    .step-item {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 10px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .step-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .step-text {
+      font-size: 12px;
+      color: var(--text);
+      word-break: break-word;
+    }
+
+    .bar-track {
+      height: 5px;
+      border-radius: 999px;
+      background: #1f293d;
+      overflow: hidden;
+      margin-top: 3px;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent);
+    }
+    .bar-fill.green { background: var(--green); }
+    .bar-fill.violet { background: var(--violet); }
+    .bar-fill.amber { background: var(--amber); }
+
+    .record-row {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      font-size: 12px;
+    }
+    .record-row.winner {
+      border-color: var(--violet);
+      background: rgba(167, 139, 250, 0.08);
+    }
+    .record-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+    }
+    .record-sub {
+      color: var(--muted);
+      font-size: 11px;
+      margin-top: 2px;
+      word-break: break-word;
+    }
+
+    .mono { font-family: var(--mono); }
+    .muted { color: var(--muted); font-size: 12px; }
+
+    @media (max-width: 1120px) {
+      .workspace { grid-template-columns: 280px 1fr; }
+      .pane-right { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>LoopE Studio</span>
+        <span class="pill info">v0.1.0 · 512-dim Merged LoopeDb</span>
+      </div>
+      <div class="status-strip" id="headerStatus">
+        <span>Loading status...</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Left: Parameters & Merge Loader -->
+      <aside class="pane pane-left">
+        <div class="card">
+          <div class="card-title">
+            <span>Judgment Parameters</span>
+            <span class="mono" style="color:var(--accent)">E / G / L</span>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="eparRange">E-par (Emotion / Style)</label>
+              <span class="field-val" id="eparVal">1.000</span>
+            </div>
+            <input id="eparRange" type="range" min="0" max="10000" step="1" value="1000" />
+            <div class="btn-row">
+              <button class="chip" onclick="setEpar(1000)">Calm 1.000</button>
+              <button class="chip" onclick="setEpar(5000)">Balanced 5.000</button>
+              <button class="chip" onclick="setEpar(9500)">Enthusiastic 9.500</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="gparRange">G-par (Topic Stickiness)</label>
+              <span class="field-val" id="gparVal">9.0</span>
+            </div>
+            <input id="gparRange" type="range" min="0" max="10" step="0.1" value="9.0" />
+            <div class="btn-row">
+              <button class="chip" onclick="setGpar(0.0)">Drift 0.0</button>
+              <button class="chip" onclick="setGpar(5.0)">Mid 5.0</button>
+              <button class="chip" onclick="setGpar(9.0)">Strict 9.0</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="lparInput">L-par (Drip Budget)</label>
+              <span class="muted">decimal int</span>
+            </div>
+            <input id="lparInput" type="text" value="10" />
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="threshRange">Break Threshold</label>
+              <span class="field-val" id="threshVal">0.28</span>
+            </div>
+            <input id="threshRange" type="range" min="0" max="0.9" step="0.02" value="0.28" />
+          </div>
+
+          <div class="field">
+            <div class="field-row"><label for="topKInput">Unified 512-dim Top-K</label></div>
+            <input id="topKInput" type="number" min="1" max="64" value="16" />
+          </div>
+
+          <label class="checkbox-row">
+            <input id="driftToggle" type="checkbox" checked />
+            <span>Compete with lower-rank article (G-par drift demo)</span>
+          </label>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Merge 256+256 → 512 LoopeDb</span>
+            <span id="assetBadge" class="pill ok">ready</span>
+          </div>
+          <div class="field">
+            <label class="muted" for="mergedPath">Pre-merged 512-dim (.loope, optional)</label>
+            <input id="mergedPath" type="text" placeholder="/path/to/merged-512.loope" />
+          </div>
+          <div class="field">
+            <label class="muted" for="factPath">Fact Source [0..256] (.loope)</label>
+            <input id="factPath" type="text" placeholder="/path/to/articles-sample.loope" />
+          </div>
+          <div class="field">
+            <label class="muted" for="dialoguePath">Dialogue Source [256..512] (.loope)</label>
+            <input id="dialoguePath" type="text" placeholder="/path/to/dialogue.loope" />
+          </div>
+          <div class="btn-row">
+            <button class="primary" id="loadBtn" onclick="loadAssets()">Merge &amp; Load</button>
+            <button class="chip" onclick="applyPreset('tinychat')">tinychat</button>
+            <button class="chip" onclick="applyPreset('test')">dialogue-test</button>
+            <button class="chip" onclick="applyPreset('train')">dialogue-train</button>
+          </div>
+          <div class="muted mono" id="loadMsg"></div>
+        </div>
+      </aside>
+
+      <!-- Center: Interactive Prompt & Output Log -->
+      <main class="pane-center">
+        <div class="quick-bar">
+          <span class="muted" style="font-weight:600">Try queries:</span>
+          <button class="chip" onclick="runPreset('Who are you?')">Who are you?</button>
+          <button class="chip" onclick="runPreset('Japanese currency sen coin yen')">1 sen coin</button>
+          <button class="chip" onclick="runPreset('Shusha Azerbaijan spring palace Natavan water')">Khan gizi spring</button>
+          <button class="chip" onclick="runPreset('French Army Infantry Division World War')">18th Infantry</button>
+          <button class="chip" onclick="runPreset('What is Android in smartphone?')">What is Android? (Break)</button>
+        </div>
+
+        <div class="chat-log" id="chatLog">
+          <div class="empty-state" id="emptyState">
+            <h3 style="margin:0 0 6px; color:var(--text)">LoopE 512-dim Merged LoopeDb</h3>
+            <p style="margin:0">
+              知識（前半 <code>[0..256]</code>）と会話（後半 <code>[256..512]</code>）を1つの
+              <code>LoopeDb</code>（512次元）に Merge 済みです。雑談クエリは会話サブ空間へ、
+              事実クエリは知識サブ空間へ、根拠不足は <code>Break</code> へ自然に分岐します。
+            </p>
+          </div>
+        </div>
+
+        <div class="composer">
+          <textarea id="queryInput" rows="2" placeholder="Ask anything (e.g., Who are you? / Japanese currency sen coin yen)..."></textarea>
+          <button class="primary" id="runBtn" onclick="runQuery()" style="height:44px; padding:0 18px;">Run Drip</button>
+        </div>
+      </main>
+
+      <!-- Right: Unified 512-dim Inspector -->
+      <aside class="pane pane-right">
+        <div class="card">
+          <div class="card-title">
+            <span>Drip Step Timeline</span>
+            <span id="timingBadge" class="mono muted">—</span>
+          </div>
+          <div id="stepsList" class="muted">Run a query to inspect step-by-step Emit / Finish / Break decisions.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Unified 512-dim Top-K</span>
+            <span id="evidenceBadge" class="mono muted">—</span>
+          </div>
+          <div id="retrievedList" class="muted">No records retrieved yet.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Style Alignment (E-par)</span>
+            <span class="mono muted">Top styles</span>
+          </div>
+          <div id="stylesList" class="muted">No style records yet.</div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const ASSETS_DIR = "/home/yuki/workspace/loope-assets/.loope";
+    const historyItems = [];
+    let selectedIndex = -1;
+
+    const eparRange = document.getElementById("eparRange");
+    const gparRange = document.getElementById("gparRange");
+    const threshRange = document.getElementById("threshRange");
+    const queryInput = document.getElementById("queryInput");
+
+    eparRange.addEventListener("input", () => {
+      document.getElementById("eparVal").textContent = (Number(eparRange.value) / 1000).toFixed(3);
+    });
+    gparRange.addEventListener("input", () => {
+      document.getElementById("gparVal").textContent = Number(gparRange.value).toFixed(1);
+    });
+    threshRange.addEventListener("input", () => {
+      document.getElementById("threshVal").textContent = Number(threshRange.value).toFixed(2);
+    });
+    queryInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        runQuery();
+      }
+    });
+
+    function setEpar(milli) {
+      eparRange.value = String(milli);
+      document.getElementById("eparVal").textContent = (milli / 1000).toFixed(3);
+    }
+    function setGpar(val) {
+      gparRange.value = String(val);
+      document.getElementById("gparVal").textContent = val.toFixed(1);
+    }
+
+    function applyPreset(kind) {
+      document.getElementById("mergedPath").value = "";
+      document.getElementById("factPath").value = `${ASSETS_DIR}/articles-sample.loope`;
+      if (kind === "test") {
+        document.getElementById("dialoguePath").value = `${ASSETS_DIR}/dialogue-test.loope`;
+      } else if (kind === "tinychat") {
+        document.getElementById("dialoguePath").value = `${ASSETS_DIR}/hf-tinychat_conversations-bfef7cdd567f/dialogue.loope`;
+      } else if (kind === "train") {
+        document.getElementById("dialoguePath").value = `${ASSETS_DIR}/dialogue-train.loope`;
+      }
+      loadAssets();
+    }
+
+    function runPreset(text) {
+      queryInput.value = text;
+      runQuery();
+    }
+
+    async function fetchStatus() {
+      try {
+        const res = await fetch("/api/status");
+        const data = await res.json();
+        updateStatusUI(data);
+      } catch (err) {
+        document.getElementById("headerStatus").textContent = "Server disconnected";
+      }
+    }
+
+    function updateStatusUI(data) {
+      document.getElementById("mergedPath").value = data.merged_path || "";
+      document.getElementById("factPath").value = data.fact_path || "";
+      document.getElementById("dialoguePath").value = data.dialogue_path || "";
+      document.getElementById("assetBadge").textContent = data.mode;
+      document.getElementById("assetBadge").className = "pill " + (data.fallback_mode ? "warn" : "ok");
+      document.getElementById("headerStatus").innerHTML = `
+        <span class="pill ok">Fact: ${data.fact_count}</span>
+        <span class="pill warn">Dialogue: ${data.dialogue_count}</span>
+        <span class="pill style">Style: ${data.style_count}</span>
+        <span>${data.dimensions}d · ${(data.load_ms + data.merge_ms).toFixed(1)} ms</span>
+      `;
+    }
+
+    async function loadAssets() {
+      const btn = document.getElementById("loadBtn");
+      const msg = document.getElementById("loadMsg");
+      btn.disabled = true;
+      msg.textContent = "Loading & merging into 512-dim LoopeDb...";
+      try {
+        const res = await fetch("/api/load", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            merged_path: document.getElementById("mergedPath").value.trim(),
+            fact_path: document.getElementById("factPath").value.trim(),
+            dialogue_path: document.getElementById("dialoguePath").value.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          msg.textContent = "Error: " + (data.error || res.statusText);
+          msg.style.color = "var(--rose)";
+        } else {
+          updateStatusUI(data);
+          msg.textContent = `Merged ${data.total_count} records (512d): load ${data.load_ms.toFixed(1)}ms, merge ${data.merge_ms.toFixed(1)}ms`;
+          msg.style.color = "var(--green)";
+        }
+      } catch (err) {
+        msg.textContent = "Request failed: " + err.message;
+        msg.style.color = "var(--rose)";
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function runQuery() {
+      const query = queryInput.value.trim();
+      if (!query) return;
+      const btn = document.getElementById("runBtn");
+      btn.disabled = true;
+
+      const payload = {
+        query,
+        emotion_milli: Number(eparRange.value),
+        gyro: Number(gparRange.value),
+        lpar: document.getElementById("lparInput").value.trim() || "10",
+        min_similarity_threshold: Number(threshRange.value),
+        max_anchor_weight: 0.85,
+        style_weight: 0.50,
+        top_k: Number(document.getElementById("topKInput").value) || 16,
+        allow_drift_candidate: document.getElementById("driftToggle").checked,
+      };
+
+      try {
+        const res = await fetch("/api/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          alert("Error: " + (data.error || res.statusText));
+          return;
+        }
+        historyItems.push({ payload, result: data });
+        selectedIndex = historyItems.length - 1;
+        renderHistory();
+        renderInspector(data);
+      } catch (err) {
+        alert("Failed to reach LoopE server: " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    function outcomePillClass(outcome) {
+      if (outcome === "Output") return "ok";
+      if (outcome === "Break") return "err";
+      return "warn";
+    }
+
+    function lanePillClass(lane) {
+      if (lane === "Fact") return "ok";
+      if (lane === "Dialogue") return "warn";
+      if (lane === "Style") return "style";
+      return "err";
+    }
+
+    function renderHistory() {
+      const log = document.getElementById("chatLog");
+      const empty = document.getElementById("emptyState");
+      if (empty) empty.remove();
+      log.innerHTML = historyItems.map((item, idx) => {
+        const { payload, result } = item;
+        const selected = idx === selectedIndex ? " selected" : "";
+        return `
+          <div class="msg${selected}" onclick="selectHistory(${idx})">
+            <div class="msg-head">
+              <span class="msg-query">${escapeHtml(payload.query)}</span>
+              <div style="display:flex; gap:6px;">
+                <span class="pill ${lanePillClass(result.winning_lane)}">${escapeHtml(result.winning_lane)}</span>
+                <span class="pill ${outcomePillClass(result.outcome)}">${escapeHtml(result.outcome)}</span>
+              </div>
+            </div>
+            <div class="msg-body">${escapeHtml(result.generated_text)}</div>
+            <div class="msg-meta">
+              <span class="pill style">E=${(payload.emotion_milli / 1000).toFixed(3)}</span>
+              <span class="pill info">G=${payload.gyro.toFixed(1)}</span>
+              <span class="pill">L=${escapeHtml(payload.lpar)}</span>
+              <span class="pill">anchor=${result.final_anchor_similarity.toFixed(3)}</span>
+              <span class="pill ok">${result.inference_ms.toFixed(3)} ms</span>
+            </div>
+          </div>
+        `;
+      }).join("");
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function selectHistory(idx) {
+      selectedIndex = idx;
+      renderHistory();
+      renderInspector(historyItems[idx].result);
+    }
+
+    function renderInspector(data) {
+      document.getElementById("timingBadge").textContent =
+        `vec ${data.vectorize_ms.toFixed(3)}ms · inf ${data.inference_ms.toFixed(3)}ms`;
+      document.getElementById("evidenceBadge").textContent =
+        `ev=${data.evidence_similarity.toFixed(3)} (cos=${data.raw_top_similarity.toFixed(3)}, lex=${(data.lexical_overlap * 100).toFixed(0)}%)`;
+
+      const stepsEl = document.getElementById("stepsList");
+      if (!data.steps.length) {
+        stepsEl.innerHTML = `<div class="muted">No Drip steps executed (${escapeHtml(data.outcome)}).</div>`;
+      } else {
+        stepsEl.innerHTML = data.steps.map((s) => {
+          const badge = s.decision === "Emit" ? "info" : s.decision === "Finish" ? "ok" : "err";
+          const pct = Math.max(0, Math.min(100, s.anchor_similarity * 100));
+          return `
+            <div class="step-item">
+              <div class="step-top">
+                <span>Step ${s.step} · ${escapeHtml(s.phase)}</span>
+                <span class="pill ${badge}">${escapeHtml(s.decision)}${s.token !== null ? "(" + s.token + ")" : ""}</span>
+              </div>
+              ${s.text ? `<div class="step-text">${escapeHtml(s.text)}</div>` : ""}
+              <div class="field-row muted mono" style="font-size:10px">
+                <span>anchor_sim (512d)</span>
+                <span>${s.anchor_similarity.toFixed(3)}</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill ${badge === "ok" ? "green" : ""}" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      const retEl = document.getElementById("retrievedList");
+      if (!data.retrieved.length) {
+        retEl.innerHTML = `<div class="muted">No matching records.</div>`;
+      } else {
+        retEl.innerHTML = data.retrieved.map((r) => {
+          const pct = Math.max(0, Math.min(100, r.similarity * 100));
+          const barClass = r.lane === "Fact" ? "green" : r.lane === "Dialogue" ? "amber" : "violet";
+          return `
+            <div class="record-row">
+              <div class="record-head">
+                <span style="display:flex; align-items:center; gap:6px; min-width:0;">
+                  <span class="pill ${lanePillClass(r.lane)}">${escapeHtml(r.lane)}</span>
+                  <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.title)}</span>
+                </span>
+                <span class="mono" style="color:var(--green)">${r.similarity.toFixed(3)}</span>
+              </div>
+              <div class="record-sub">cluster #${r.category}${r.detail ? " · " + escapeHtml(r.detail) : ""}</div>
+              <div class="bar-track"><div class="bar-fill ${barClass}" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      const stylesEl = document.getElementById("stylesList");
+      if (!data.styles.length) {
+        stylesEl.innerHTML = `<div class="muted">No style records.</div>`;
+      } else {
+        stylesEl.innerHTML = data.styles.slice(0, 6).map((st) => {
+          const pct = Math.max(0, Math.min(100, st.emotion_alignment * 100));
+          return `
+            <div class="record-row${st.selected ? " winner" : ""}">
+              <div class="record-head">
+                <span>${escapeHtml(st.opener)} / ${escapeHtml(st.ending)}</span>
+                <span class="mono" style="color:var(--violet)">E=${(st.emotion_milli / 1000).toFixed(1)}</span>
+              </div>
+              <div class="record-sub">align ${(st.emotion_alignment * 100).toFixed(1)}%${st.selected ? " · SELECTED" : ""}</div>
+              <div class="bar-track"><div class="bar-fill violet" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    fetchStatus();
+  </script>
+</body>
+</html>
