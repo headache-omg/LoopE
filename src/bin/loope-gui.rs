@@ -3,7 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use loope::compiler::{
     CrossLink, MemoryBank, MountLang, MountedDbInfo, NodeKind, OverlayPostLearner, PostLearnInput,
@@ -283,13 +283,28 @@ fn write_json<T: Serialize>(stream: &mut TcpStream, status: &str, value: &T) -> 
 fn execute_query(bank: &MemoryBank, req: &QueryRequest) -> Result<serde_json::Value, String> {
     let params = make_parameters(req.emotion_milli, req.gyro)?;
     let lpar: LPar = req.lpar.parse().map_err(|e| format!("{e}"))?;
+    let threshold = if req.min_similarity_threshold.is_finite() {
+        req.min_similarity_threshold.clamp(0.0, 1.0)
+    } else {
+        0.25
+    };
+    let anchor_w = if req.max_anchor_weight.is_finite() {
+        req.max_anchor_weight.clamp(0.0, 1.0)
+    } else {
+        0.75
+    };
+    let style_w = if req.style_weight.is_finite() {
+        req.style_weight.clamp(0.0, 2.0)
+    } else {
+        0.25
+    };
     let config = GraphQueryConfig {
         locality_radius: req.locality_radius.clamp(0, 8),
         candidate_count: 16,
         policy: ReevaluationPolicy {
-            min_similarity_threshold: req.min_similarity_threshold,
-            max_anchor_weight: req.max_anchor_weight,
-            style_weight: req.style_weight,
+            min_similarity_threshold: threshold,
+            max_anchor_weight: anchor_w,
+            style_weight: style_w,
         },
         max_hops: req.max_hops.clamp(1, 32),
         vector_advance_blend: 0.25,
@@ -299,6 +314,8 @@ fn execute_query(bank: &MemoryBank, req: &QueryRequest) -> Result<serde_json::Va
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(Some(req)) = read_http_request(&mut stream) else {
         return;
     };
@@ -311,7 +328,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
             INDEX_HTML.as_bytes(),
         ),
         ("GET", "/api/status") => {
-            let guard = state.read().expect("state lock");
+            let guard = state.read().unwrap_or_else(|e| e.into_inner());
             write_json(&mut stream, "200 OK", &status_from_state(&guard))
         }
         ("POST", "/api/mount") => match serde_json::from_slice::<MountRequest>(&req.body) {
@@ -322,7 +339,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
             ) {
                 Ok(new_state) => {
                     let resp = status_from_state(&new_state);
-                    *state.write().expect("state lock") = new_state;
+                    *state.write().unwrap_or_else(|e| e.into_inner()) = new_state;
                     write_json(&mut stream, "200 OK", &resp)
                 }
                 Err(err) => write_json(
@@ -339,7 +356,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
         },
         ("POST", "/api/query") => match serde_json::from_slice::<QueryRequest>(&req.body) {
             Ok(q_req) => {
-                let guard = state.read().expect("state lock");
+                let guard = state.read().unwrap_or_else(|e| e.into_inner());
                 match execute_query(&guard.bank, &q_req) {
                     Ok(resp) => write_json(&mut stream, "200 OK", &resp),
                     Err(err) => write_json(
@@ -362,7 +379,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
                     "dialogue" => NodeKind::Dialogue,
                     _ => NodeKind::Injected,
                 };
-                let mut guard = state.write().expect("state lock");
+                let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
                 let mut post = OverlayPostLearner::default();
                 let res = post.post_learn(
                     &mut guard.bank,

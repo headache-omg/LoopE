@@ -735,7 +735,7 @@ impl DiskBacking {
         }
         #[cfg(not(unix))]
         {
-            let mut guard = self.file.lock().expect("disk file lock");
+            let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
             guard.seek(SeekFrom::Start(offset))?;
             guard.read_exact(buf)
         }
@@ -920,11 +920,24 @@ impl DiskBacking {
     }
 
     fn read_payload(&self, node_id: u32) -> io::Result<NodePayload> {
+        const MAX_NODE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
         let node = self.node(node_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("unknown node {node_id}"))
         })?;
-        let mut buf = vec![0_u8; node.payload_len as usize];
-        self.read_exact_at(self.header.payloads_offset + node.payload_offset, &mut buf)?;
+        let payload_len = node.payload_len as usize;
+        if payload_len > MAX_NODE_PAYLOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupted payload_len {payload_len} exceeds safety bound"),
+            ));
+        }
+        let abs_offset = self
+            .header
+            .payloads_offset
+            .checked_add(node.payload_offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload offset overflow"))?;
+        let mut buf = vec![0_u8; payload_len];
+        self.read_exact_at(abs_offset, &mut buf)?;
         serde_json::from_slice(&buf).map_err(io::Error::from)
     }
 }
@@ -4420,10 +4433,10 @@ fn read_and_parse_header(file: &mut File) -> io::Result<ParsedHeader> {
         ));
     }
     let dimensions = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
-    if dimensions == 0 {
+    if dimensions == 0 || dimensions > 65_536 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid zero dimensions in LOOPE header",
+            format!("invalid dimensions {dimensions} in LOOPE header"),
         ));
     }
 

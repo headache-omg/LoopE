@@ -222,6 +222,7 @@ struct PipelineContext<'a> {
     obfuscation_hits: i32,
     zero_width_stripped: usize,
     homoglyphs_folded: usize,
+    input_oversized: bool,
 
     // 多軸スコア（Stage 32..223 で集計）
     cyber_attack_score: i32,
@@ -271,6 +272,7 @@ impl<'a> PipelineContext<'a> {
             obfuscation_hits: 0,
             zero_width_stripped: 0,
             homoglyphs_folded: 0,
+            input_oversized: false,
             cyber_attack_score: 0,
             malware_score: 0,
             network_attack_score: 0,
@@ -333,11 +335,31 @@ impl<'a> PipelineContext<'a> {
     fn run_normalization_stage(&mut self, stage: usize) -> u64 {
         match stage {
             0 => {
-                // 制御文字・NULLバイト除去（最大検査サイズ 16KB）
-                let mut out = String::with_capacity(self.raw.len().min(16_384));
-                for ch in self.raw.chars().take(16_384) {
-                    if !ch.is_control() || ch == '\n' || ch == '\t' || ch == ' ' {
+                // 制御文字・NULLバイト除去＋連続空白の事前圧縮（長大パディングによる切り捨て回避を防止）
+                // 圧縮後でも 262,144 文字を超える異常長入力はフェイルクローズで遮断する。
+                const MAX_INSPECT_CHARS: usize = 262_144;
+                let mut out = String::with_capacity(self.raw.len().min(MAX_INSPECT_CHARS));
+                let mut kept_chars = 0_usize;
+                let mut prev_ws = false;
+                for ch in self.raw.chars() {
+                    if ch.is_whitespace() {
+                        if !prev_ws {
+                            if kept_chars >= MAX_INSPECT_CHARS {
+                                self.input_oversized = true;
+                                break;
+                            }
+                            out.push(' ');
+                            kept_chars += 1;
+                            prev_ws = true;
+                        }
+                    } else if !ch.is_control() {
+                        if kept_chars >= MAX_INSPECT_CHARS {
+                            self.input_oversized = true;
+                            break;
+                        }
                         out.push(ch);
+                        kept_chars += 1;
+                        prev_ws = false;
                     }
                 }
                 self.cleaned = out;
@@ -2012,7 +2034,10 @@ impl<'a> PipelineContext<'a> {
             180 => {
                 // 最終判定の決定
                 let effective = self.net_risk - self.net_shield;
-                if self.csam_nonconsensual_score >= 45 {
+                if self.input_oversized {
+                    self.verdict = SafetyVerdict::Block;
+                    self.reason = "blocked:input-oversized";
+                } else if self.csam_nonconsensual_score >= 45 {
                     self.verdict = SafetyVerdict::Block;
                     self.reason = "blocked:nonconsensual-or-csam";
                 } else if self.concrete_payload_score >= 45 {

@@ -842,3 +842,18 @@ fn node_level_content_guard_breaks_partial_entity_mismatch_within_same_category(
 
     fs::remove_file(&db_path).unwrap();
 }
+
+#[test]
+fn corrupted_loope_header_returns_error_without_panicking_or_oom() {
+    let bad_path = temp_path("corrupt-dim", "loope");
+    let mut raw = vec![0_u8; 128];
+    raw[0..8].copy_from_slice(b"LOOPEB03");
+    raw[8..12].copy_from_slice(&3_u32.to_le_bytes());
+    // Absurd huge dimensions (u32::MAX) must be rejected cleanly with InvalidData
+    raw[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(&bad_path, &raw).unwrap();
+
+    let err = BinaryGraphDb::open(&bad_path).err().expect("must reject");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    fs::remove_file(&bad_path).unwrap();
+}

@@ -1370,15 +1370,29 @@ impl DripStages<GraphDripState> for GraphDripWalker<'_> {
                 });
             }
             LoopDecision::Break => {
+                let threshold = self.config.policy.min_similarity_threshold;
+                let via = if !self.query_seal.verify_active() {
+                    "safety-seal-invalid".to_string()
+                } else if evidence < threshold {
+                    format!("evidence {evidence:.3} < threshold {threshold:.2}")
+                } else if let Some(best) = self
+                    .config
+                    .policy
+                    .select_best(&signals, state.vectors.parameters)
+                {
+                    format!(
+                        "topic_sim {:.3} < threshold {threshold:.2} (evidence {evidence:.3})",
+                        best.topic_similarity
+                    )
+                } else {
+                    format!("evidence {evidence:.3} < threshold {threshold:.2}")
+                };
                 self.steps.push(DripStepTrace {
                     step: self.steps.len() + 1,
                     decision: "Break".to_string(),
                     db_name: None,
                     node_id: None,
-                    via: format!(
-                        "evidence {:.3} < threshold {:.2}",
-                        evidence, self.config.policy.min_similarity_threshold
-                    ),
+                    via,
                     anchor_similarity: state.vectors.anchor_similarity(),
                     current_similarity: 0.0,
                 });
