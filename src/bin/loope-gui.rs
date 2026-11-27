@@ -5,127 +5,178 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Instant;
 
-use loope::chat::{ChatEngine, GenerateRequest};
-use loope::knowledge::MERGED_DIMENSIONS;
-use loope::merge::{DialogueAsset, load_merged_file, merge_databases};
-use loope::vector_compiler::{ArticleCodec, ArticleDb};
+use loope::compiler::{
+    CrossLink, MemoryBank, MountLang, MountedDbInfo, NodeKind, OverlayPostLearner, PostLearnInput,
+    infer_lang_from_name,
+};
+use loope::drip::ReevaluationPolicy;
+use loope::graph_engine::{GraphEngine, GraphQueryConfig, make_parameters};
+use loope::knowledge::DEFAULT_DIMENSIONS;
+use loope::learning::PostLearning;
+use loope::parameters::LPar;
 use serde::{Deserialize, Serialize};
 
 const INDEX_HTML: &str = include_str!("loope_gui.html");
-const DEFAULT_FACT_PATH: &str = "/home/yuki/workspace/loope-assets/.loope/articles-sample.loope";
-const DEFAULT_STYLE_PATH: &str = "/home/yuki/workspace/loope-assets/.loope/hf-tinychat_conversations-bfef7cdd567f/dialogue.loope";
 const MAX_HTTP_BYTES: usize = 2 * 1024 * 1024;
 
 struct AppState {
-    mode: String,
-    merged_path: String,
-    fact_path: String,
-    dialogue_path: String,
-    engine: ChatEngine,
-    load_ms: f64,
-    merge_ms: f64,
-    fallback_mode: bool,
+    bank: MemoryBank,
+    mount_ms: f64,
+    demo_mode: bool,
 }
 
 #[derive(Serialize)]
 struct StatusResponse {
     dimensions: usize,
-    mode: String,
-    merged_path: String,
-    fact_path: String,
-    dialogue_path: String,
-    fact_count: usize,
-    dialogue_count: usize,
-    style_count: usize,
-    total_count: usize,
-    load_ms: f64,
-    merge_ms: f64,
-    fallback_mode: bool,
+    total_nodes: usize,
+    mount_ms: f64,
+    demo_mode: bool,
+    dbs: Vec<MountedDbInfo>,
 }
 
 #[derive(Deserialize)]
-struct LoadRequest {
+struct MountRequest {
     #[serde(default)]
-    merged_path: String,
+    dimensions: Option<usize>,
     #[serde(default)]
-    fact_path: String,
+    base_paths: Vec<String>,
     #[serde(default)]
-    dialogue_path: String,
+    overlay_path: String,
 }
 
-fn load_from_merged(merged_path: &str) -> Result<AppState, String> {
+#[derive(Deserialize)]
+struct QueryRequest {
+    query: String,
+    emotion_milli: u16,
+    gyro: f64,
+    lpar: String,
+    min_similarity_threshold: f32,
+    max_anchor_weight: f32,
+    style_weight: f32,
+    max_hops: usize,
+    locality_radius: u32,
+}
+
+#[derive(Deserialize)]
+struct InjectRequest {
+    title: String,
+    body: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    local_links: Vec<u32>,
+    #[serde(default)]
+    cross_links: Vec<CrossLink>,
+}
+
+fn db_name_from_path(path: &Path, fallback: &str) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn mount_bank(
+    dimensions: Option<usize>,
+    base_paths: &[String],
+    overlay_path: &str,
+) -> Result<AppState, String> {
     let t0 = Instant::now();
-    let (db, query_space) = load_merged_file(Path::new(merged_path))
-        .map_err(|e| format!("failed to load merged DB '{merged_path}': {e}"))?;
-    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut bank = if base_paths.is_empty() && overlay_path.trim().is_empty() {
+        MemoryBank::with_dimensions(dimensions.unwrap_or(DEFAULT_DIMENSIONS))
+            .map_err(|e| e.to_string())?
+    } else if let Some(d) = dimensions {
+        MemoryBank::with_dimensions(d).map_err(|e| e.to_string())?
+    } else {
+        MemoryBank::default()
+    };
+
+    for (idx, raw) in base_paths.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (explicit_lang, without_lang) = match trimmed.split_once(':') {
+            Some((tag, rest)) if MountLang::parse_tag(tag).is_some() => {
+                (MountLang::parse_tag(tag), rest.trim())
+            }
+            _ => (None, trimmed),
+        };
+        let (name, path_str) = match without_lang.split_once('=') {
+            Some((n, p)) if !n.trim().is_empty() => (n.trim().to_string(), p.trim()),
+            _ => (
+                db_name_from_path(Path::new(without_lang), &format!("base-{idx}")),
+                without_lang,
+            ),
+        };
+        let lang = explicit_lang.unwrap_or_else(|| infer_lang_from_name(&name));
+        bank.mount_base_file_with_lang(name, Path::new(path_str), lang)
+            .map_err(|e| format!("failed to mount base DB '{path_str}': {e}"))?;
+    }
+
+    let ov = overlay_path.trim();
+    if !ov.is_empty() {
+        let name = db_name_from_path(Path::new(ov), "overlay");
+        bank.mount_overlay_file(name, Path::new(ov))
+            .map_err(|e| format!("failed to mount overlay DB '{ov}': {e}"))?;
+    } else {
+        bank.mount_overlay_memory("overlay")
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(AppState {
-        mode: "merged-file".to_string(),
-        merged_path: merged_path.to_string(),
-        fact_path: String::new(),
-        dialogue_path: String::new(),
-        engine: ChatEngine::new(db, query_space),
-        load_ms,
-        merge_ms: 0.0,
-        fallback_mode: false,
+        bank,
+        mount_ms,
+        demo_mode: false,
     })
 }
 
-fn load_and_merge(fact_path: &str, dialogue_path: &str) -> Result<AppState, String> {
+fn build_demo_state(dimensions: usize) -> AppState {
     let t0 = Instant::now();
-    let fact_db = ArticleDb::load(Path::new(fact_path), &ArticleCodec)
-        .map_err(|e| format!("failed to load fact DB '{fact_path}': {e}"))?;
-    let dialogue_asset = DialogueAsset::load(Path::new(dialogue_path))
-        .map_err(|e| format!("failed to load dialogue DB '{dialogue_path}': {e}"))?;
-    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let t1 = Instant::now();
-    let (merged_db, query_space, _) = merge_databases(&fact_db, &dialogue_asset)
-        .map_err(|e| format!("failed to merge 256+256 -> 512 DB: {e}"))?;
-    let merge_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-    Ok(AppState {
-        mode: "live-merged".to_string(),
-        merged_path: String::new(),
-        fact_path: fact_path.to_string(),
-        dialogue_path: dialogue_path.to_string(),
-        engine: ChatEngine::new(merged_db, query_space),
-        load_ms,
-        merge_ms,
-        fallback_mode: false,
-    })
-}
-
-fn build_fallback_state() -> AppState {
-    let t0 = Instant::now();
-    let engine = ChatEngine::fallback();
-    let merge_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut bank = MemoryBank::with_dimensions(dimensions).expect("valid demo dimensions");
+    bank.mount_overlay_memory("overlay")
+        .expect("mount demo overlay");
+    let mut post = OverlayPostLearner::default();
+    let _ = post.post_learn(
+        &mut bank,
+        PostLearnInput {
+            title: "LoopE".into(),
+            body: "LoopE は非Top-K 特徴索引・関連エッジ・物理近接配置と複数 `.loope` マウント（既存記憶DB＋追加記憶DB）で推論する省メモリ・省電力アーキテクチャです。".into(),
+            prompt: "LoopE とは何ですか？".into(),
+            kind: NodeKind::Concept,
+            local_links: Vec::new(),
+            cross_links: Vec::new(),
+        },
+    );
+    let _ = post.post_learn(
+        &mut bank,
+        PostLearnInput {
+            title: "追加記憶DB (PostLearning / INJECT)".into(),
+            body: "既存記憶DBを書き換えず、同じ次元数 D の追加記憶DBへ新規ノードとクロスリンクを即時追記して横断参照できます。".into(),
+            prompt: "追加記憶DB の仕組み".into(),
+            kind: NodeKind::Injected,
+            local_links: vec![0],
+            cross_links: Vec::new(),
+        },
+    );
     AppState {
-        mode: "fallback".to_string(),
-        merged_path: String::new(),
-        fact_path: String::new(),
-        dialogue_path: String::new(),
-        engine,
-        load_ms: 0.0,
-        merge_ms,
-        fallback_mode: true,
+        bank,
+        mount_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        demo_mode: true,
     }
 }
 
 fn status_from_state(state: &AppState) -> StatusResponse {
-    let (fact_count, dialogue_count, style_count) = state.engine.counts();
     StatusResponse {
-        dimensions: MERGED_DIMENSIONS,
-        mode: state.mode.clone(),
-        merged_path: state.merged_path.clone(),
-        fact_path: state.fact_path.clone(),
-        dialogue_path: state.dialogue_path.clone(),
-        fact_count,
-        dialogue_count,
-        style_count,
-        total_count: fact_count + dialogue_count + style_count,
-        load_ms: state.load_ms,
-        merge_ms: state.merge_ms,
-        fallback_mode: state.fallback_mode,
+        dimensions: state.bank.dimensions(),
+        total_nodes: state.bank.total_nodes(),
+        mount_ms: state.mount_ms,
+        demo_mode: state.demo_mode,
+        dbs: state.bank.summary(),
     }
 }
 
@@ -226,6 +277,24 @@ fn write_json<T: Serialize>(stream: &mut TcpStream, status: &str, value: &T) -> 
     write_http_response(stream, status, "application/json; charset=utf-8", &body)
 }
 
+fn execute_query(bank: &MemoryBank, req: &QueryRequest) -> Result<serde_json::Value, String> {
+    let params = make_parameters(req.emotion_milli, req.gyro)?;
+    let lpar: LPar = req.lpar.parse().map_err(|e| format!("{e}"))?;
+    let config = GraphQueryConfig {
+        locality_radius: req.locality_radius.clamp(0, 8),
+        candidate_count: 16,
+        policy: ReevaluationPolicy {
+            min_similarity_threshold: req.min_similarity_threshold,
+            max_anchor_weight: req.max_anchor_weight,
+            style_weight: req.style_weight,
+        },
+        max_hops: req.max_hops.clamp(1, 32),
+        vector_advance_blend: 0.25,
+    };
+    let outcome = GraphEngine::new(bank).run(&req.query, &lpar, params, config);
+    serde_json::to_value(outcome).map_err(|e| e.to_string())
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
     let Ok(Some(req)) = read_http_request(&mut stream) else {
         return;
@@ -242,19 +311,34 @@ fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
             let guard = state.read().expect("state lock");
             write_json(&mut stream, "200 OK", &status_from_state(&guard))
         }
-        ("POST", "/api/load") => match serde_json::from_slice::<LoadRequest>(&req.body) {
-            Ok(load_req) => {
-                let loaded = if !load_req.merged_path.trim().is_empty() {
-                    load_from_merged(load_req.merged_path.trim())
-                } else {
-                    load_and_merge(load_req.fact_path.trim(), load_req.dialogue_path.trim())
-                };
-                match loaded {
-                    Ok(new_state) => {
-                        let resp = status_from_state(&new_state);
-                        *state.write().expect("state lock") = new_state;
-                        write_json(&mut stream, "200 OK", &resp)
-                    }
+        ("POST", "/api/mount") => match serde_json::from_slice::<MountRequest>(&req.body) {
+            Ok(mount_req) => match mount_bank(
+                mount_req.dimensions,
+                &mount_req.base_paths,
+                &mount_req.overlay_path,
+            ) {
+                Ok(new_state) => {
+                    let resp = status_from_state(&new_state);
+                    *state.write().expect("state lock") = new_state;
+                    write_json(&mut stream, "200 OK", &resp)
+                }
+                Err(err) => write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": err }),
+                ),
+            },
+            Err(err) => write_json(
+                &mut stream,
+                "400 Bad Request",
+                &serde_json::json!({ "error": err.to_string() }),
+            ),
+        },
+        ("POST", "/api/query") => match serde_json::from_slice::<QueryRequest>(&req.body) {
+            Ok(q_req) => {
+                let guard = state.read().expect("state lock");
+                match execute_query(&guard.bank, &q_req) {
+                    Ok(resp) => write_json(&mut stream, "200 OK", &resp),
                     Err(err) => write_json(
                         &mut stream,
                         "400 Bad Request",
@@ -268,15 +352,39 @@ fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
                 &serde_json::json!({ "error": err.to_string() }),
             ),
         },
-        ("POST", "/api/generate") => match serde_json::from_slice::<GenerateRequest>(&req.body) {
-            Ok(gen_req) => {
-                let guard = state.read().expect("state lock");
-                match guard.engine.generate(&gen_req) {
-                    Ok(resp) => write_json(&mut stream, "200 OK", &resp),
+        ("POST", "/api/inject") => match serde_json::from_slice::<InjectRequest>(&req.body) {
+            Ok(inj) => {
+                let kind = match inj.kind.as_str() {
+                    "concept" => NodeKind::Concept,
+                    "dialogue" => NodeKind::Dialogue,
+                    _ => NodeKind::Injected,
+                };
+                let mut guard = state.write().expect("state lock");
+                let mut post = OverlayPostLearner::default();
+                let res = post.post_learn(
+                    &mut guard.bank,
+                    PostLearnInput {
+                        title: inj.title,
+                        body: inj.body,
+                        prompt: inj.prompt,
+                        kind,
+                        local_links: inj.local_links,
+                        cross_links: inj.cross_links,
+                    },
+                );
+                match res {
+                    Ok(()) => write_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "injected_node_id": post.last_node_id,
+                            "status": status_from_state(&guard),
+                        }),
+                    ),
                     Err(err) => write_json(
                         &mut stream,
                         "400 Bad Request",
-                        &serde_json::json!({ "error": err }),
+                        &serde_json::json!({ "error": err.to_string() }),
                     ),
                 }
             }
@@ -294,65 +402,79 @@ fn handle_connection(mut stream: TcpStream, state: Arc<RwLock<AppState>>) {
     };
 }
 
-enum CliTarget {
-    Auto,
-    Merged(String),
-    Pair(String, String),
+struct CliConfig {
+    port: u16,
+    dimensions: Option<usize>,
+    base_paths: Vec<String>,
+    overlay_path: String,
 }
 
-fn parse_cli() -> Result<(u16, CliTarget), String> {
+fn parse_cli() -> Result<CliConfig, String> {
     let mut port = 8787_u16;
-    let mut positional = Vec::new();
+    let mut dimensions: Option<usize> = None;
+    let mut base_paths = Vec::new();
+    let mut overlay_path = String::new();
+
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--port" {
-            let val = args
-                .next()
-                .ok_or_else(|| "missing value for --port".to_string())?;
-            port = val
-                .parse()
-                .map_err(|_| format!("invalid port number: {val}"))?;
-        } else {
-            positional.push(arg);
+        match arg.as_str() {
+            "--port" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --port".to_string())?;
+                port = val
+                    .parse()
+                    .map_err(|_| format!("invalid port number: {val}"))?;
+            }
+            "--dim" | "-d" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --dim".to_string())?;
+                dimensions = Some(val.parse().map_err(|_| format!("invalid dim: {val}"))?);
+            }
+            "--db" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --db".to_string())?;
+                base_paths.push(val);
+            }
+            "--overlay" => {
+                overlay_path = args
+                    .next()
+                    .ok_or_else(|| "missing value for --overlay".to_string())?;
+            }
+            other => base_paths.push(other.to_string()),
         }
     }
-    match positional.as_slice() {
-        [] => Ok((port, CliTarget::Auto)),
-        [merged] => Ok((port, CliTarget::Merged(merged.clone()))),
-        [fact, dialogue] => Ok((port, CliTarget::Pair(fact.clone(), dialogue.clone()))),
-        _ => Err(
-            "usage: loope-gui [--port PORT] [MERGED_512.loope | FACT.loope DIALOGUE.loope]"
-                .to_string(),
-        ),
-    }
+
+    Ok(CliConfig {
+        port,
+        dimensions,
+        base_paths,
+        overlay_path,
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (port, target) = parse_cli()?;
-
-    let initial_state = match target {
-        CliTarget::Merged(path) => load_from_merged(&path)?,
-        CliTarget::Pair(fact, dialogue) => load_and_merge(&fact, &dialogue)?,
-        CliTarget::Auto
-            if Path::new(DEFAULT_FACT_PATH).exists() && Path::new(DEFAULT_STYLE_PATH).exists() =>
-        {
-            load_and_merge(DEFAULT_FACT_PATH, DEFAULT_STYLE_PATH)?
-        }
-        CliTarget::Auto => build_fallback_state(),
+    let cli = parse_cli()?;
+    let initial_state = if cli.base_paths.is_empty() && cli.overlay_path.is_empty() {
+        build_demo_state(cli.dimensions.unwrap_or(DEFAULT_DIMENSIONS))
+    } else {
+        mount_bank(cli.dimensions, &cli.base_paths, &cli.overlay_path)?
     };
 
     let status = status_from_state(&initial_state);
     println!(
-        "LoopE Studio GUI listening on http://127.0.0.1:{port} (512-dim LoopeDb: {} total = {} Fact + {} Dialogue + {} Style, mode={})",
-        status.total_count,
-        status.fact_count,
-        status.dialogue_count,
-        status.style_count,
-        status.mode
+        "LoopE Studio GUI listening on http://127.0.0.1:{} ({}D f32, {} mounted DBs, {} total nodes, mount={:.2}ms)",
+        cli.port,
+        status.dimensions,
+        status.dbs.len(),
+        status.total_nodes,
+        status.mount_ms
     );
 
     let shared = Arc::new(RwLock::new(initial_state));
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = TcpListener::bind(("127.0.0.1", cli.port))?;
 
     for incoming in listener.incoming() {
         match incoming {
@@ -372,64 +494,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unified_512_fallback_handles_dialogue_fact_epar_and_break() {
-        let state = build_fallback_state();
+    fn demo_bank_queries_and_live_injects_into_overlay() {
+        let mut state = build_demo_state(DEFAULT_DIMENSIONS);
+        let res = execute_query(
+            &state.bank,
+            &QueryRequest {
+                query: "LoopE とは何ですか？".into(),
+                emotion_milli: 3_000,
+                gyro: 7.5,
+                lpar: "6".into(),
+                min_similarity_threshold: 0.20,
+                max_anchor_weight: 0.70,
+                style_weight: 0.25,
+                max_hops: 3,
+                locality_radius: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(res["status"], "Output");
 
-        // Conversational query hits Dialogue subspace [256..512], not Fact records.
-        let who = state
-            .engine
-            .generate(&GenerateRequest {
-                query: "Who are you?".into(),
-                emotion_milli: 3_500,
-                gyro: 8.5,
-                lpar: "10".into(),
-                min_similarity_threshold: 0.25,
-                max_anchor_weight: 0.85,
-                style_weight: 0.50,
-                top_k: 8,
-                allow_drift_candidate: true,
-            })
-            .unwrap();
-        assert_eq!(who.outcome, "Output");
-        assert_eq!(who.winning_lane, "Dialogue");
-        assert!(who.generated_text.contains("LoopE"));
+        let mut post = OverlayPostLearner::default();
+        post.post_learn(
+            &mut state.bank,
+            PostLearnInput {
+                title: "富士山".into(),
+                body: "標高3776メートルの活火山。".into(),
+                prompt: String::new(),
+                kind: NodeKind::Injected,
+                local_links: Vec::new(),
+                cross_links: Vec::new(),
+            },
+        )
+        .unwrap();
 
-        // Fact query hits Fact subspace [0..256] and reflects E-par style.
-        let calm = state
-            .engine
-            .generate(&GenerateRequest {
-                query: "Japanese currency sen coin yen".into(),
-                emotion_milli: 1_000,
-                gyro: 9.0,
-                lpar: "10".into(),
-                min_similarity_threshold: 0.25,
-                max_anchor_weight: 0.85,
-                style_weight: 0.50,
-                top_k: 8,
-                allow_drift_candidate: true,
-            })
-            .unwrap();
-        assert_eq!(calm.outcome, "Output");
-        assert_eq!(calm.winning_lane, "Fact");
-        assert!(calm.generated_text.starts_with("Certainly."));
-        assert!(calm.generated_text.contains("1 sen coin"));
-
-        // Unknown query triggers Break.
-        let broke = state
-            .engine
-            .generate(&GenerateRequest {
-                query: "What is Android in smartphone?".into(),
-                emotion_milli: 5_000,
-                gyro: 7.0,
-                lpar: "10".into(),
-                min_similarity_threshold: 0.25,
-                max_anchor_weight: 0.85,
-                style_weight: 0.50,
-                top_k: 8,
-                allow_drift_candidate: true,
-            })
-            .unwrap();
-        assert_eq!(broke.outcome, "Break");
-        assert_eq!(broke.winning_lane, "Break");
+        let fuji = execute_query(
+            &state.bank,
+            &QueryRequest {
+                query: "富士山 活火山".into(),
+                emotion_milli: 2_500,
+                gyro: 8.0,
+                lpar: "6".into(),
+                min_similarity_threshold: 0.20,
+                max_anchor_weight: 0.70,
+                style_weight: 0.25,
+                max_hops: 2,
+                locality_radius: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(fuji["status"], "Output");
+        assert!(fuji["assembled_text"].as_str().unwrap().contains("富士山"));
     }
 }

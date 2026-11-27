@@ -1,53 +1,83 @@
-# LoopE 検証プロトタイプ
+# LoopE
 
-LoopE（Loop Elevation）は、Attention-Drip による推論と条件付き反復を中核とし、外部 DB に知識を保持する Rust の AI アーキテクチャ。モデル系統の構想に Glep-M（General LoopE Pre-parameterized Model）がある。このプロトタイプでは、同じ演算器を繰り返し呼ぶことで解ける課題と、それに必要な演算回数を調べる。
+LoopE（Loop Elevation）は、Attention-Drip による条件付き反復を中核とし、外部 `.loope` DB に知識を保持する純粋 Rust の AI アーキテクチャです。Self-Attention や全件総当たり Top-K を使わず、**小メモリ・省電力・高性能**な推論と学習の分離を目指します。
 
-## 比較実験
+## コア設計
 
-`Cargo.toml` のあるフォルダーで実行する。
+- **性能規格は次元数 `D`**: アセット数で次元を連結せず、全マウント DB で共通の表現解像度 `D`（既定 `256D`、任意の正整数、`f32` 非量子化）を使用します。
+- **複数 `.loope` マウント（既存記憶DB ＋ 追加記憶DB）**:
+  - **既存記憶DB（`PreLearning`）**: `.jsqnl` などから事前コンパイルした読み取り専用の `LOOPEB03` ファイル群（`LOOPEB02` 後方互換）。起動時は 128B ヘッダと軽量ピボット表のみを読み、ノード・ベクトル・カテゴリ重心・エッジ・索引・ペイロードをすべてオンデマンド参照します。
+  - **2階層カテゴリパーティション & ICF 先行ルーティング**: コンパイル時に大分類・小分類ごとの厳密な連続領域 `[node_start, node_end)` へ物理配置し、推論時は逆カテゴリ頻度（ICF）とカテゴリ重心で対象パーティションを絞り込みます。未知語や内容語不一致はノード探索前に即座に `Break` します。
+  - **言語タグ付きマウント**: `--db ja:PATH` / `--db en:PATH` で複数言語の DB を同時マウントし、クエリ言語に応じて自動的にルーティングできます。
+  - **追加記憶DB（`PostLearning` / `INJECT`）**: 書き込み可能な軽量 `.loope` オーバーレイ。巨大な既存記憶DBを書き換えずに新規ノードやクロスリンクを即時追記し、推論時は既存記憶DBと一緒に横断参照します。
+- **非 Top-K グラフ探索（`GraphEngine`）**:
+  1. 全マウント DB に対する `O(log M)` 特徴索引と 2 階層カテゴリ ICF ルーティングで対象パーティションと上位エントリ候補を決定。
+  2. `LoopE` が `L-par` の枠内で `DripStages` を反復し、選択パーティション内の関連エッジ・物理近接配置（`current ± locality_radius`）・クロスリンクのみを局所探索。
+  3. 固定の `anchor_vector` と反復更新される `current_vector`（`f32` `D` 次元）に対して、`G-par`（話題固執度）と `E-par`（表現エネルギー一致度）で再評価し、`Emit` / `Finish` / `Break` を選択。
+  4. 本文ペイロードは確定（`Emit`）したノードだけ遅延シークで読み込み。
+
+## クイックスタート
+
+### テストと到達判定実験
 
 ```sh
-cargo run --offline --example reachability
 cargo test --offline --all-targets
+cargo run --offline --example reachability
 ```
 
-合成データ上で、開始ノードから目標ノードまで到達できるかを調べる。演算器は一回につき辺を一つたどる。入力・初期状態・演算器をそろえ、上限1回と上限4回で結果と実際の評価回数を比較する。4回はこの実験用の値。
-
-1ステップで届く例、3ステップで届く例、行き止まり、循環、4回の上限を超える経路を用意した。出力の `None` はトークンを返せなかったことを示す。上限で打ち切られた場合は到達可否が未確定のため、既知の正解と実行結果を併記する。
-
-この実験が測るのは、一段ずつ進む演算器を繰り返し呼ぶ効果と評価回数。Glep-M の推論品質や、同じ計算量での優位性は評価範囲外。
-
-## 設計仕様と現行コード
-
-### JSQNL記事のベクトルコンパイラ
-
-`loope-vector` は JSQNL CLI で `enwiki` テーブルを SELECT し、記事名・説明・概要を教師なしで分類する。
+### 既存記憶DBのコンパイル（`PreLearning`）
 
 ```sh
-cargo run --release --bin loope-vector -- /path/to/jsqnl /path/to/articles-sample.jsqnl articles.loope 8
+cargo run --release --bin loope-compile -- build \
+  --output jawiki-256d.loope \
+  --dim 256 \
+  /path/to/jawiki.jsqnl
 ```
 
-語の出現頻度と文書頻度から 256 次元のハッシュ化 TF-IDF ベクトルを作り、コサイン類似度に基づく spherical k-means で分類する。カテゴリ数は第4引数で指定する。元データ中の関連情報とメタデータは出力にも保持するが、分類に使う特徴量は記事名・説明・概要のみ。標準出力にカテゴリ別件数と代表語を出す。カテゴリ番号は実行内で有効。
+### 追加記憶DBへの動的注入（`PostLearning` / `INJECT`）
 
-出力は `ArticleCodec` で読める実験用の JSON 形式で、正式な `.loope` 仕様は未確定。全記事をメモリに保持するため、サンプルや小さなシャード向け。
+```sh
+cargo run --release --bin loope-compile -- inject overlay.loope \
+  --dim 256 \
+  --title "メモ" \
+  --body "既存記憶DBを書き換えずに追加記憶DBへ追記した知識。" \
+  --cross-link jawiki-256d:0
+```
 
-### アーキテクチャ
+### 複数 DB マウントでの非 Top-K クエリ
 
-| 項目 | 設計仕様 | 現行コード |
-| --- | --- | --- |
-| Attention-Drip | 言語・カテゴリーを判定し、対応する知識とベクトルを参照する。類似度・文脈を比較し、次トークン候補を複数生成して話題への適合性を再評価する。 | [`Inference::run`](src/inference.rs) が言語・カテゴリーの参照結果を使って知識を引き、知識とベクトルを読み取り専用で [`DripStages`](src/drip.rs) に渡す。比較・候補生成・再評価の具体処理は利用側が実装する。 |
-| 条件付き反復 | 同じ演算機構を繰り返し、各回の判断で続行・返却・打ち切りを選ぶ。 | [`core`](src/core.rs) は `Continue`・`Return(token)`・`Break` を処理する。`max_iterations` は呼び出し側が指定する検証用の反復上限。 |
-| `.loope` | 知識とベクトルを同じ項目に対応付け、カテゴリー・関連情報・メタデータを保持する。事前定義ベクトルの関連付けと、新規知識から生成したベクトルの保存に対応する。 | [`KnowledgeRecord` と `LoopeDb`](src/knowledge.rs) で追加・修正・関連情報の更新ができる。ベクトルは直接渡すか、利用側の生成器で作る。ファイルの読み書きは利用側が用意した `LoopeCodec` を使う。 |
-| 学習 | 知識の記録・分類・関連付け・修正を行い、事前学習と事後学習を区別する。 | [`PreLearning` と `PostLearning`](src/learning.rs) はそれぞれストアを更新できる。分類・更新規則は各実装が決める。 |
-| E-par | 文脈で決まった感情の表現強度を 0.000〜10.000、0.001刻みで正確に扱う。 | [`EPar`](src/parameters.rs) は 0.001 単位の整数を保持し、出力制御に渡す。 |
-| G-par | 話題への固執度を 0〜10 で制御する。 | [`GPar`](src/parameters.rs) は有限の 0〜10 を受け付け、判断用のコンテキストと出力制御に渡す。 |
-| L-par | 一度の推論で実行するDrip件数を整数で指定する。設計上の固定最大値は設けない。 | [`LPar`](src/parameters.rs) は十進整数の文字列から作り、Dripの実行ごとに一件消費する。返却・打ち切りで早期終了できる。候補数は独立して指定する。現行APIでゼロを渡すと実行件数もゼロになる。 |
+```sh
+cargo run --release --bin loope-compile -- query \
+  --db jawiki-256d.loope \
+  --overlay overlay.loope \
+  --epar 3.5 --gpar 8.0 --lpar 6 \
+  "富士山 火山"
+```
 
-アーキテクチャでは Self-Attention を使わず、判断機構と知識保存機構を論理的に分離する。E-par・G-par・L-par はそれぞれ独立に設定し、知識ベクトルの付与規則からも独立させる。
+### ヘッダ検査（オンデマンド・0ms）
 
-## 未確定の設計項目
+```sh
+cargo run --release --bin loope-compile -- info jawiki-256d.loope
+```
 
-- 類似度・話題適合度の評価式、候補選定、反復間のフィードバック、終了判断の詳細。到達判定の実験で使う状態更新と終了条件は、その課題専用。
-- `.loope` のバイナリ構造、インデックス方式、圧縮方式、知識更新規則の詳細。
-- G-par の刻み幅、L-par の最小許容値、Drip の並列実行。
-- E-par・G-par を具体的な表現や話題適合度に反映する規則。言語・カテゴリー判定、DB参照、判断・出力制御の実装は差し替え可能。
+### Web GUI（純粋 Rust 標準ライブラリ HTTP サーバ）
+
+```sh
+cargo run --release --bin loope-gui -- --port 8787 \
+  --db /path/to/jawiki-256d.loope \
+  --overlay /path/to/overlay.loope
+```
+
+## モジュール構成
+
+| モジュール | 役割 |
+| --- | --- |
+| [`src/core.rs`](src/core.rs) | `LoopE`・`LoopDecision`（`Continue` / `Emit` / `Finish` / `Return` / `Break`）・`SequenceExit` |
+| [`src/parameters.rs`](src/parameters.rs) | `EPar`（0.001刻み整数）・`GPar`（0..=10）・`LPar`（任意精度10進整数） |
+| [`src/learning.rs`](src/learning.rs) | `PreLearning`・`PostLearning` トレイト |
+| [`src/knowledge.rs`](src/knowledge.rs) | `KnowledgeRecord`・`LoopeDb`・`LoopeCodec`・`cosine_similarity`・`normalize_f32` |
+| [`src/drip.rs`](src/drip.rs) | `AttentionDrip`・`DripStages`・`ReevaluationPolicy`・`emotion_alignment` |
+| [`src/inference.rs`](src/inference.rs) | `DripVectorState`（固定 `anchor_vector`＋可変 `current_vector`）・`Inference` |
+| [`src/compiler.rs`](src/compiler.rs) | `LOOPEB03` コンパイラ（2階層カテゴリパーティション・ICF索引）・オンデマンド `BinaryGraphDb`・複数マウント `MemoryBank`・`BinaryPreLearner`・`OverlayPostLearner` |
+| [`src/graph_engine.rs`](src/graph_engine.rs) | 2階層 ICF ルーティング & 非 Top-K 複数DB横断推論エンジン `GraphEngine` |
+| [`src/teacher.rs`](src/teacher.rs) | 外部教師モデルとの反復校正（`CompilerProfile`）支援モジュール |

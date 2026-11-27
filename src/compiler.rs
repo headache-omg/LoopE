@@ -1,47 +1,111 @@
-//! 言語非依存の抽象化バイナリ（`LOOPEB01`）コンパイラおよびグラフDBローダー。
+//! 機械ネイティブ・バイナリ（`LOOPEB02`）コンパイラ、オンデマンドDBローダー、
+//! および既存記憶DB（`PreLearning`）＋追加記憶DB（`PostLearning` / `INJECT`）の複数マウント基盤。
 //!
-//! JSQNL の設計前提（カテゴリ集約・エンティティ/リンク関連付け・近接並べ替え・`INJECT`）を
-//! そのまま `.loope` のバイナリ構造に落とし込む：
-//! 1. 入力（`.jsqnl` / `LOOPEF01` / `loope-article-vectors-v1` / `loope-dialogues-v1`）を
-//!    純粋 Rust でストリーミング読み込み（Python・外部プロセス不要、巨大ファイルでも低メモリ）。
-//! 2. 言語固有のストップワード表や辞書を使わず、UTF-8 文字列の統計的希少特徴（DF/IDF）と
-//!    構造的関連キー（Wikidata Q-ID・会話ターン）から関連グラフを構築。
-//! 3. 非同期ラベル伝播でカテゴリを集約し、関連が近いノード同士が物理的に隣接するよう並べ替え（Locality Ordering）。
-//! 4. 256-bit 抽象化バイナリ署名（`[u64; 4]`、CPU `POPCNT` で高速比較）と遅延シーク用ペイロードを持つ
-//!    固定長バイナリ形式 `LOOPEB01` へ書き出す。
+//! 設計要点:
+//! 1. 次元数 `D` はアセット数ではなくモデル解像度としてヘッダで指定する（既定 256D、非量子化 `f32`）。
+//! 2. 入力（`.jsqnl` / `LOOPEF01` / `loope-article-vectors-v1` / `loope-dialogues-v1`）を
+//!    純粋 Rust でマルチスレッド・ストリーミング読み込み（Python・外部プロセス不要）。
+//! 3. 特徴・エンティティ関連グラフ構築 → 非同期ラベル伝播カテゴリ集約 → 物理近接並べ替え（Locality Ordering）
+//!    → 近傍平滑化付き `D` 次元 `f32` ベクトル算出 → 固定長バイナリ `LOOPEB02` 出力。
+//! 4. 読み取り専用の既存記憶DBはヘッダ（96B）と軽量ピボット表のみを RAM に置き、
+//!    ノード・ベクトル・エッジ・索引・ペイロードをすべてオンデマンド読み込みする（起動ほぼ 0ms・省メモリ）。
+//! 5. 動的追加（`INJECT` / `PostLearning`）は独立した書き込み可能な追加記憶DBへ反映し、
+//!    巨大な既存記憶DBを一切書き換えずに複数同時マウントして横断探索できる。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(not(unix))]
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::knowledge::LOOPE_EXTENSION;
+use crate::knowledge::{DEFAULT_DIMENSIONS, LOOPE_EXTENSION, normalize_f32};
+use crate::learning::{PostLearning, PreLearning};
 
-pub const BINARY_MAGIC: &[u8; 8] = b"LOOPEB01";
-const BINARY_VERSION: u32 = 1;
+pub const BINARY_MAGIC_V2: &[u8; 8] = b"LOOPEB02";
+pub const BINARY_MAGIC: &[u8; 8] = b"LOOPEB03";
+const BINARY_VERSION_V2: u32 = 2;
+const BINARY_VERSION: u32 = 3;
 const LOOPEF01_MAGIC: &[u8; 8] = b"LOOPEF01";
-const HEADER_SIZE: usize = 64;
-const NODE_RECORD_SIZE: usize = 64;
+const HEADER_SIZE_V2: usize = 96;
+const HEADER_SIZE: usize = 128;
+const NODE_RECORD_SIZE: usize = 32;
 const EDGE_RECORD_SIZE: usize = 8;
 const BUCKET_RECORD_SIZE: usize = 20;
+const CATEGORY_RECORD_SIZE: usize = 28;
+const PIVOT_TARGET_COUNT: usize = 1024;
+const RAM_CATEGORY_CACHE_LIMIT: usize = 8_192;
 
 const DF_TABLE_BITS: usize = 22;
 const DF_TABLE_SIZE: usize = 1 << DF_TABLE_BITS;
 const DF_TABLE_MASK: usize = DF_TABLE_SIZE - 1;
 
-const TAG_ENTITY: u64 = 0xE171_71E5_0000_0001;
-const TAG_LINK: u64 = 0x114B_5000_0000_0002;
-const TAG_TERM: u64 = 0x7E43_0000_0000_0003;
-const TAG_SHINGLE: u64 = 0x5419_61E0_0000_0004;
+const TAG_MASK: u64 = 0x000F;
+const TAG_ENTITY: u64 = 1;
+const TAG_LINK: u64 = 2;
+const TAG_TERM: u64 = 3;
+const TAG_SHINGLE: u64 = 4;
+const TAG_BIGRAM: u64 = 5;
+const TAG_HIRA_TERM: u64 = 6;
+
+#[inline]
+fn tagged_hash(tag: u64, bytes: &[u8]) -> u64 {
+    tagged_hash_salted(tag, bytes, 0)
+}
+
+#[inline]
+fn tagged_hash_salted(tag: u64, bytes: &[u8], salt: u64) -> u64 {
+    let base = fnv1a_bytes(bytes) ^ salt ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (splitmix64(base) & !TAG_MASK) | (tag & TAG_MASK)
+}
+
+/// 特徴ハッシュがシャングルやひらがな機能語ではなく「主要内容語（漢字・カタカナ・ASCII語／バイグラム）」かを返す。
+pub fn is_content_term_hash(hash: u64) -> bool {
+    let tag = hash & TAG_MASK;
+    tag == TAG_TERM || tag == TAG_BIGRAM
+}
+
+/// 特徴ハッシュがバイグラムを除く単一内容語（`TAG_TERM`）かを返す。
+pub fn is_unigram_content_term_hash(hash: u64) -> bool {
+    (hash & TAG_MASK) == TAG_TERM
+}
+
+/// 日本語の依頼・疑問表現に頻出する1文字漢字語幹（「教えて」「知りたい」「思う」「何」等）かを返す。
+/// これらを必須エンティティ語から外すことで、「太陽系について教えて」のような自然な日本語クエリが
+/// 2語厳格一致ガードで誤って Break されるのを防ぐ。
+pub fn is_japanese_query_helper_hash(hash: u64) -> bool {
+    const HELPERS: &[&str] = &[
+        "教", "知", "思", "何", "誰", "見", "言", "聞", "書", "話", "調", "頼",
+    ];
+    HELPERS
+        .iter()
+        .any(|s| tagged_hash(TAG_TERM, s.as_bytes()) == hash)
+}
+
+/// 特徴ハッシュの種別に応じたクエリ時・コンパイル時の基本重み係数を返す。
+/// 漢字・カタカナ・ASCII 語を最重視し、ひらがな機能語や部分シャングルの過大影響を抑制する。
+pub fn feature_tag_scale(hash: u64) -> f64 {
+    match hash & TAG_MASK {
+        TAG_TERM | TAG_BIGRAM => 1.0,
+        TAG_SHINGLE => 0.25,
+        TAG_HIRA_TERM => 0.22,
+        _ => 1.0,
+    }
+}
 
 /// コンパイル時の設定。
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOptions {
+    /// モデルの表現解像度となる次元数 `D`（既定: 256、`f32` 非量子化）。
+    pub dimensions: usize,
     /// 入力ソース1件あたりの最大読み込み件数（`None` で全件）。
     pub max_records_per_source: Option<usize>,
     /// 1ノードあたり保持する最大関連エッジ数（最大 255）。
@@ -52,21 +116,438 @@ pub struct CompileOptions {
     pub max_index_features_per_node: usize,
     /// 曖昧さ回避ページをコンパイル時に除外するか（既定: `true`）。
     pub skip_disambiguation: bool,
+    /// 教師あり `.jsqnl` 読み込み時の最小品質スコア（1..=5、既定: 2 で低品質ノイズを除外）。
+    pub min_quality: u8,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
+            dimensions: DEFAULT_DIMENSIONS,
             max_records_per_source: None,
             max_edges_per_node: 8,
             max_postings_per_feature: 48,
             max_index_features_per_node: 24,
             skip_disambiguation: true,
+            min_quality: 2,
         }
     }
 }
 
-/// ノードの種別（言語には依存しない構造種別のみ）。
+fn default_profile_version() -> u32 {
+    1
+}
+
+fn default_rule_weight() -> f32 {
+    7.0
+}
+
+/// 教師モデルによる反復校正で調整されるコンパイラハイパーパラメータ。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CompileHyperparams {
+    pub title_term_boost: f64,
+    pub title_bigram_boost: f64,
+    pub title_shingle_boost: f64,
+    pub title_len_decay: f64,
+    pub neighbor_smooth_scale: f64,
+    pub entity_edge_weight: f64,
+    pub dialogue_seq_weight: f64,
+    pub max_text_df_ratio: f64,
+    pub concept_alias_scale: f64,
+    pub min_dialogue_body_chars: usize,
+}
+
+impl Default for CompileHyperparams {
+    fn default() -> Self {
+        Self {
+            title_term_boost: 12.0,
+            title_bigram_boost: 11.0,
+            title_shingle_boost: 4.0,
+            title_len_decay: 0.35,
+            neighbor_smooth_scale: 0.25,
+            entity_edge_weight: 4.0,
+            dialogue_seq_weight: 5.0,
+            max_text_df_ratio: 0.20,
+            concept_alias_scale: 0.65,
+            min_dialogue_body_chars: 2,
+        }
+    }
+}
+
+impl CompileHyperparams {
+    pub fn clamp_safe(&mut self) {
+        self.title_term_boost = self.title_term_boost.clamp(4.0, 20.0);
+        self.title_bigram_boost = self.title_bigram_boost.clamp(4.0, 20.0);
+        self.title_shingle_boost = self.title_shingle_boost.clamp(1.0, 12.0);
+        self.title_len_decay = self.title_len_decay.clamp(0.05, 1.0);
+        self.neighbor_smooth_scale = self.neighbor_smooth_scale.clamp(0.0, 0.6);
+        self.entity_edge_weight = self.entity_edge_weight.clamp(1.0, 10.0);
+        self.dialogue_seq_weight = self.dialogue_seq_weight.clamp(1.0, 10.0);
+        self.max_text_df_ratio = self.max_text_df_ratio.clamp(0.05, 0.50);
+        self.concept_alias_scale = self.concept_alias_scale.clamp(0.2, 1.5);
+        self.min_dialogue_body_chars = self.min_dialogue_body_chars.clamp(1, 20);
+    }
+}
+
+/// 概念クラスタ・同義語・上位語を展開する教師ルール。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConceptRule {
+    /// 正規概念名（例: `"金融/仮想通貨"`, `"スポーツ/サッカー"`）。
+    pub canonical: String,
+    /// この概念を発火・共有させる同義語・関連語・下位語群。
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    /// 概念特徴の基本重み（既定: 7.0）。
+    #[serde(default = "default_rule_weight")]
+    pub weight: f32,
+}
+
+/// 教師モデル（GPT-OSS 20B 等）との 1+3 反復校正ループで獲得するコンパイラ知識プロファイル。
+///
+/// 全件を LLM でアノテーションするのではなく、代表サンプル＋テスト評価フィードバックで
+/// このプロファイルを鍛え、本番の全件コンパイルは純粋 Rust で一括高速実行する。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompilerProfile {
+    #[serde(default = "default_profile_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub round: usize,
+    #[serde(default)]
+    pub hyperparams: CompileHyperparams,
+    /// 概念・同義語・上位語ルール。
+    #[serde(default)]
+    pub concept_rules: Vec<ConceptRule>,
+    /// 誤ヒットや無関係ホップを招くストップ語・ノイズ橋渡し語。
+    #[serde(default)]
+    pub stop_terms: Vec<String>,
+    /// 語単位の重み倍率（0.1..=4.0）。
+    #[serde(default)]
+    pub term_weights: BTreeMap<String, f32>,
+    /// 除外対象となる低情報・定型ノイズ応答。
+    #[serde(default)]
+    pub noise_phrases: Vec<String>,
+    /// 感情・表現強度（`E-par` / `energy_milli`）校正用マーカーと増減値（-4000..=5000）。
+    #[serde(default)]
+    pub emotion_lexicon: BTreeMap<String, i16>,
+}
+
+impl Default for CompilerProfile {
+    fn default() -> Self {
+        Self {
+            version: default_profile_version(),
+            language: "auto".to_string(),
+            round: 0,
+            hyperparams: CompileHyperparams::default(),
+            concept_rules: Vec::new(),
+            stop_terms: Vec::new(),
+            term_weights: BTreeMap::new(),
+            noise_phrases: Vec::new(),
+            emotion_lexicon: BTreeMap::new(),
+        }
+    }
+}
+
+impl CompilerProfile {
+    pub fn load_from_path(path: &Path) -> io::Result<Self> {
+        let bytes = fs::read(path)?;
+        let mut profile: Self = serde_json::from_slice(&bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        profile.sanitize();
+        Ok(profile)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        fs::write(path, json)
+    }
+
+    pub fn sanitize(&mut self) {
+        self.hyperparams.clamp_safe();
+        // 概念ルールの正規化・重複統合（最大 256 ルール）
+        let mut merged: BTreeMap<String, (Vec<String>, f32)> = BTreeMap::new();
+        for rule in self.concept_rules.drain(..) {
+            let canon = rule.canonical.trim().to_string();
+            if canon.is_empty() {
+                continue;
+            }
+            let entry = merged
+                .entry(canon)
+                .or_insert_with(|| (Vec::new(), rule.weight.clamp(6.0, 14.0)));
+            entry.1 = entry.1.max(rule.weight.clamp(6.0, 14.0));
+            for trig in rule.triggers {
+                let t = trig.trim();
+                if t.chars().count() >= 2 && !entry.0.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+                    entry.0.push(t.to_string());
+                }
+            }
+            entry.0.truncate(12);
+        }
+        self.concept_rules = merged
+            .into_iter()
+            .filter(|(_, (trigs, _))| !trigs.is_empty())
+            .take(256)
+            .map(|(canonical, (triggers, weight))| ConceptRule {
+                canonical,
+                triggers,
+                weight,
+            })
+            .collect();
+
+        let mut stops = BTreeSet::new();
+        for s in self.stop_terms.drain(..) {
+            let trimmed = s.trim().to_lowercase();
+            if trimmed.chars().count() >= 2 {
+                stops.insert(trimmed);
+            }
+        }
+        self.stop_terms = stops.into_iter().take(512).collect();
+
+        let mut clean_weights = BTreeMap::new();
+        for (k, v) in std::mem::take(&mut self.term_weights) {
+            let kt = k.trim().to_lowercase();
+            if kt.chars().count() >= 2 && v.is_finite() {
+                clean_weights.insert(kt, v.clamp(0.1, 4.0));
+            }
+        }
+        self.term_weights = clean_weights;
+
+        let mut noises = BTreeSet::new();
+        for p in self.noise_phrases.drain(..) {
+            let trimmed = normalize_title_key(&p);
+            if !trimmed.is_empty() && trimmed.chars().count() <= 24 {
+                noises.insert(trimmed);
+            }
+        }
+        self.noise_phrases = noises.into_iter().take(256).collect();
+
+        let mut clean_emo = BTreeMap::new();
+        for (k, v) in std::mem::take(&mut self.emotion_lexicon) {
+            let kt = k.trim().to_lowercase();
+            if !kt.is_empty() && v != 0 {
+                clean_emo.insert(kt, v.clamp(-4_000, 5_000));
+            }
+        }
+        self.emotion_lexicon = clean_emo;
+    }
+}
+
+struct CompiledConceptRule {
+    canonical: String,
+    canonical_entity_hash: u64,
+    alias_features: Vec<(u64, f64)>,
+    weight: f64,
+    trigger_lowers: Vec<String>,
+}
+
+/// パス1〜5で O(1) 参照できるようコンパイル済みにした `CompilerProfile`。
+struct CompiledProfile {
+    is_active: bool,
+    hyperparams: CompileHyperparams,
+    stop_hashes: HashSet<u64>,
+    weight_multipliers: HashMap<u64, f64>,
+    rules: Vec<CompiledConceptRule>,
+    /// primary feature hash -> Vec<(rule_idx, None = 即一致 / Some(trigger_idx) = 部分一致確認)>
+    trigger_hash_to_rules: HashMap<u64, Vec<(usize, Option<usize>)>>,
+    noise_phrases_norm: HashSet<String>,
+    emotion_markers: Vec<(String, i32)>,
+}
+
+impl CompiledProfile {
+    fn from_option(profile: Option<&CompilerProfile>) -> Self {
+        let Some(prof) = profile else {
+            return Self {
+                is_active: false,
+                hyperparams: CompileHyperparams::default(),
+                stop_hashes: HashSet::new(),
+                weight_multipliers: HashMap::new(),
+                rules: Vec::new(),
+                trigger_hash_to_rules: HashMap::new(),
+                noise_phrases_norm: HashSet::new(),
+                emotion_markers: Vec::new(),
+            };
+        };
+
+        let mut hyperparams = prof.hyperparams;
+        hyperparams.clamp_safe();
+
+        let mut stop_hashes = HashSet::new();
+        for term in &prof.stop_terms {
+            for h in exact_term_hashes(term) {
+                stop_hashes.insert(h);
+            }
+        }
+
+        let mut weight_multipliers = HashMap::new();
+        for (term, &mult) in &prof.term_weights {
+            let clamped = f64::from(mult.clamp(0.1, 4.0));
+            for h in exact_term_hashes(term) {
+                weight_multipliers.insert(h, clamped);
+            }
+        }
+
+        let mut rules = Vec::new();
+        let mut trigger_hash_to_rules: HashMap<u64, Vec<(usize, Option<usize>)>> = HashMap::new();
+        for rule in &prof.concept_rules {
+            let canon = rule.canonical.trim();
+            if canon.is_empty() || rule.triggers.is_empty() {
+                continue;
+            }
+            let rule_idx = rules.len();
+            let canonical_entity_hash =
+                tagged_hash(TAG_ENTITY, format!("concept:{canon}").as_bytes());
+            let mut alias_map: BTreeMap<u64, f64> = BTreeMap::new();
+
+            // 正規概念の葉語（「金融/仮想通貨」->「仮想通貨」）もエイリアスに含める
+            let leaf = canon.rsplit('/').next().unwrap_or(canon);
+            for (h, _) in extract_text_features(leaf) {
+                if !stop_hashes.contains(&h) {
+                    alias_map.entry(h).or_insert(1.0);
+                }
+            }
+
+            let mut trigger_lowers = Vec::new();
+            for trig in &rule.triggers {
+                let norm = trig.trim().to_lowercase();
+                if norm.chars().count() < 2 {
+                    continue;
+                }
+                let trig_idx = trigger_lowers.len();
+                trigger_lowers.push(norm.clone());
+
+                let feats = extract_text_features(&norm);
+                let term_hashes: Vec<u64> = feats
+                    .iter()
+                    .map(|&(h, _)| h)
+                    .filter(|&h| matches!(h & TAG_MASK, TAG_TERM | TAG_BIGRAM | TAG_HIRA_TERM))
+                    .collect();
+
+                if term_hashes.len() == 1 {
+                    trigger_hash_to_rules
+                        .entry(term_hashes[0])
+                        .or_default()
+                        .push((rule_idx, None));
+                } else if let Some(&first_h) = term_hashes.first() {
+                    trigger_hash_to_rules
+                        .entry(first_h)
+                        .or_default()
+                        .push((rule_idx, Some(trig_idx)));
+                } else if let Some(&(first_h, _)) = feats.first() {
+                    trigger_hash_to_rules
+                        .entry(first_h)
+                        .or_default()
+                        .push((rule_idx, Some(trig_idx)));
+                }
+
+                for (h, _) in feats {
+                    if !stop_hashes.contains(&h) {
+                        let scale = if matches!(h & TAG_MASK, TAG_TERM | TAG_BIGRAM) {
+                            1.0
+                        } else {
+                            0.45
+                        };
+                        alias_map
+                            .entry(h)
+                            .and_modify(|v| *v = v.max(scale))
+                            .or_insert(scale);
+                    }
+                }
+            }
+
+            let mut alias_features: Vec<(u64, f64)> = alias_map.into_iter().collect();
+            alias_features.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            alias_features.truncate(20);
+
+            rules.push(CompiledConceptRule {
+                canonical: canon.to_string(),
+                canonical_entity_hash,
+                alias_features,
+                weight: f64::from(rule.weight.clamp(6.0, 14.0)),
+                trigger_lowers,
+            });
+        }
+
+        let noise_phrases_norm: HashSet<String> = prof
+            .noise_phrases
+            .iter()
+            .map(|p| normalize_title_key(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+
+        let emotion_markers: Vec<(String, i32)> = prof
+            .emotion_lexicon
+            .iter()
+            .filter(|(k, v)| !k.trim().is_empty() && **v != 0)
+            .map(|(k, &v)| (k.trim().to_lowercase(), i32::from(v)))
+            .collect();
+
+        let is_active = !stop_hashes.is_empty()
+            || !weight_multipliers.is_empty()
+            || !rules.is_empty()
+            || !noise_phrases_norm.is_empty()
+            || !emotion_markers.is_empty();
+
+        Self {
+            is_active,
+            hyperparams,
+            stop_hashes,
+            weight_multipliers,
+            rules,
+            trigger_hash_to_rules,
+            noise_phrases_norm,
+            emotion_markers,
+        }
+    }
+
+    fn is_noise_item(&self, item: &SourceItem) -> bool {
+        if item.kind != NodeKind::Dialogue {
+            return false;
+        }
+        let body_chars = item.body.trim().chars().count();
+        if body_chars < self.hyperparams.min_dialogue_body_chars {
+            return true;
+        }
+        if !self.noise_phrases_norm.is_empty() && body_chars <= 24 {
+            let norm = normalize_title_key(&item.body);
+            if self.noise_phrases_norm.contains(&norm) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn exact_term_hashes(term: &str) -> Vec<u64> {
+    let norm = term.trim().to_lowercase();
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let feats = extract_text_features(&norm);
+    let char_len = norm.chars().count();
+    for (h, _) in feats {
+        let tag = h & TAG_MASK;
+        if matches!(tag, TAG_TERM | TAG_BIGRAM | TAG_HIRA_TERM)
+            || (char_len <= 3 && tag == TAG_SHINGLE)
+        {
+            out.push(h);
+        }
+    }
+    let title_norm = normalize_title_key(&norm);
+    if !title_norm.is_empty() {
+        out.push(tagged_hash(TAG_LINK, title_norm.as_bytes()));
+    }
+    out
+}
+
+/// ノードの種別（構造種別のみ）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum NodeKind {
@@ -106,7 +587,14 @@ impl EdgeKind {
     }
 }
 
-/// コンパイル前の中間入力アイテム（言語非依存）。
+/// 既存記憶DBなど別マウントDBのノードを指すクロスリンク（追加記憶DBから既存記憶DBへ張る）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossLink {
+    pub target_db: String,
+    pub target_node_id: u32,
+}
+
+/// コンパイル前の中間入力アイテム。
 #[derive(Debug, Clone)]
 pub struct SourceItem {
     pub external_id: u64,
@@ -114,23 +602,26 @@ pub struct SourceItem {
     pub title: String,
     pub body: String,
     pub prompt: String,
-    /// Wikidata Q-ID や明示的リンク先などの言語非依存関連キー。
+    /// Wikidata Q-ID や明示的リンク先などの関連キー。
     pub entity_keys: Vec<String>,
     pub link_keys: Vec<String>,
     /// 同一会話内の前後リンク等に使うグループキー。
     pub sequence_group: Option<String>,
 }
 
-/// ペイロード部（Top-K スキャン無しで、実際に訪問・Emit したノードだけ遅延シーク読込する）。
+/// ペイロード部（実際に確定・訪問したノードだけ遅延読み込みする）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePayload {
     pub title: String,
     pub body: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_links: Vec<CrossLink>,
 }
 
-/// 固定長 64 バイトのバイナリノードヘッダ（物理的に近接並べ替え済み）。
+/// 固定長 32 バイトのバイナリノードメタデータ（物理的に近接並べ替え済み）。
+/// `D` 次元 `f32` ベクトル本体は別領域に同じ `NodeId` 順で連続配置される。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BinaryNode {
     pub external_id: u64,
@@ -138,7 +629,6 @@ pub struct BinaryNode {
     pub kind: NodeKind,
     pub edge_len: u8,
     pub energy_milli: u16,
-    pub signature: [u64; 4],
     pub edge_start: u32,
     pub payload_len: u32,
     pub payload_offset: u64,
@@ -152,225 +642,723 @@ pub struct BinaryEdge {
     pub kind: EdgeKind,
 }
 
-/// 特徴ハッシュ → ノードID列のエントリ索引バケット（`feature_hash` 昇順ソート済み）。
+/// 特徴ハッシュ → ノードID列のエントリ索引バケット（`feature_hash` 昇順ソート済み、20B固定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexBucket {
     pub feature_hash: u64,
     pub df: u32,
     pub start: u32,
     pub len: u16,
+    /// この特徴が出現するカテゴリパーティション数（ICF 算出用、1..=u16::MAX）。
+    pub cf: u16,
+}
+
+/// 2階層カテゴリ（`大分類/小分類`）の物理パーティション定義（28B固定）。
+/// ノードID `[node_start, node_end)` がディスク上で厳密に連続配置される。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinaryCategory {
+    pub category_id: u32,
+    pub major_id: u32,
+    pub node_start: u32,
+    pub node_end: u32,
+    pub name_offset: u64,
+    pub name_len: u32,
+}
+
+/// ヘッダ解析情報（`loope-compile info` やマウント前検査向け）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbHeaderInfo {
+    pub format: String,
+    pub version: u32,
+    pub dimensions: usize,
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub bucket_count: usize,
+    pub posting_count: usize,
+    pub category_count: usize,
+    pub major_count: usize,
+    pub file_bytes: u64,
 }
 
 /// コンパイル結果レポート。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompileReport {
     pub format: String,
+    pub dimensions: usize,
     pub nodes: usize,
     pub skipped_disambiguation: usize,
     pub edges: usize,
     pub categories: usize,
+    pub major_categories: usize,
     pub index_buckets: usize,
     pub payload_bytes: u64,
 }
 
-/// 抽象化バイナリ `.loope`（`LOOPEB01`）のメモリ＋遅延シークDB。
-///
-/// 探索時は 64 バイト固定長ノード・8 バイトエッジ・ソート済み索引のみを扱い、
-/// JSON/UTF-8 本文は `read_payload` 呼び出し時だけシーク読み込みする。
-pub struct BinaryGraphDb {
-    path: Option<PathBuf>,
-    payload_base_offset: u64,
-    nodes: Vec<BinaryNode>,
-    edges: Vec<BinaryEdge>,
-    buckets: Vec<IndexBucket>,
-    postings: Vec<u32>,
-    /// 動的 `inject` やインメモリ構築時のペイロード保持領域。
-    inline_payloads: BTreeMap<u32, Vec<u8>>,
+#[derive(Debug, Clone, Copy)]
+struct ParsedHeader {
+    version: u32,
+    dimensions: usize,
+    node_count: usize,
+    bucket_count: usize,
+    edge_count: usize,
+    posting_count: usize,
+    nodes_offset: u64,
+    vectors_offset: u64,
+    edges_offset: u64,
+    buckets_offset: u64,
+    postings_offset: u64,
+    payloads_offset: u64,
+    category_count: usize,
+    major_count: usize,
+    categories_offset: u64,
+    category_vectors_offset: u64,
+    category_names_offset: u64,
 }
 
-impl BinaryGraphDb {
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
+struct DiskBacking {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    file: Mutex<File>,
+    header: ParsedHeader,
+    /// ソート済みバケット配列を等間隔サンプリングした軽量ピボット表（最大1024件・約16KB）。
+    pivots: Vec<(u64, usize)>,
+    /// カテゴリ数が軽量（<= 8192）な場合のみ保持する O(log C) 範囲キャッシュ（0 syscall で node->cat 解決）。
+    cat_cache: Vec<BinaryCategory>,
+}
 
-    pub fn edge_count(&self) -> usize {
-        self.edges.len()
-    }
-
-    pub fn bucket_count(&self) -> usize {
-        self.buckets.len()
-    }
-
-    pub fn node(&self, node_id: u32) -> Option<&BinaryNode> {
-        self.nodes.get(node_id as usize)
-    }
-
-    pub fn edges_of(&self, node_id: u32) -> &[BinaryEdge] {
-        let Some(node) = self.node(node_id) else {
-            return &[];
-        };
-        let start = node.edge_start as usize;
-        let end = start.saturating_add(usize::from(node.edge_len));
-        self.edges.get(start..end).unwrap_or(&[])
-    }
-
-    /// 特徴ハッシュを O(log M) 二分探索で引く（全件 Top-K スキャンなし）。
-    pub fn lookup_feature(&self, feature_hash: u64) -> Option<(u32, &[u32])> {
-        let idx = self
-            .buckets
-            .binary_search_by_key(&feature_hash, |b| b.feature_hash)
-            .ok()?;
-        let bucket = self.buckets[idx];
-        let start = bucket.start as usize;
-        let end = start.saturating_add(usize::from(bucket.len));
-        Some((bucket.df, self.postings.get(start..end).unwrap_or(&[])))
-    }
-
-    /// 実際に訪問・確定したノードの本文だけを遅延シークで読み出す。
-    pub fn read_payload(&self, node_id: u32) -> io::Result<NodePayload> {
-        if let Some(bytes) = self.inline_payloads.get(&node_id) {
-            return serde_json::from_slice(bytes).map_err(io::Error::from);
+impl DiskBacking {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.file.read_exact_at(buf, offset)
         }
+        #[cfg(not(unix))]
+        {
+            let mut guard = self.file.lock().expect("disk file lock");
+            guard.seek(SeekFrom::Start(offset))?;
+            guard.read_exact(buf)
+        }
+    }
+
+    fn read_bucket(&self, idx: usize) -> io::Result<IndexBucket> {
+        let mut raw = [0_u8; BUCKET_RECORD_SIZE];
+        let offset = self.header.buckets_offset + (idx * BUCKET_RECORD_SIZE) as u64;
+        self.read_exact_at(offset, &mut raw)?;
+        Ok(decode_bucket(&raw))
+    }
+
+    fn lookup_feature_with_cf(&self, feature_hash: u64) -> Option<(u32, u16, Vec<u32>)> {
+        let count = self.header.bucket_count;
+        if count == 0 {
+            return None;
+        }
+        // ピボット表（RAM上・システムコール0回）で探索区間を 1/1024 に絞り込む
+        let (mut lo, mut hi) = if self.pivots.is_empty() {
+            (0_usize, count)
+        } else {
+            match self.pivots.binary_search_by_key(&feature_hash, |&(h, _)| h) {
+                Ok(p_idx) => {
+                    let b_idx = self.pivots[p_idx].1;
+                    (b_idx, b_idx + 1)
+                }
+                Err(ins) => {
+                    let left = if ins == 0 {
+                        0
+                    } else {
+                        self.pivots[ins - 1].1 + 1
+                    };
+                    let right = if ins < self.pivots.len() {
+                        self.pivots[ins].1
+                    } else {
+                        count
+                    };
+                    (left, right)
+                }
+            }
+        };
+
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let bucket = self.read_bucket(mid).ok()?;
+            match bucket.feature_hash.cmp(&feature_hash) {
+                std::cmp::Ordering::Equal => {
+                    let len = usize::from(bucket.len);
+                    let mut raw = vec![0_u8; len * 4];
+                    let offset = self.header.postings_offset + u64::from(bucket.start) * 4;
+                    self.read_exact_at(offset, &mut raw).ok()?;
+                    let postings = raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| u32::from_le_bytes(c))
+                        .collect();
+                    let cf = bucket.cf.max(1);
+                    return Some((bucket.df, cf, postings));
+                }
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
+    fn lookup_feature(&self, feature_hash: u64) -> Option<(u32, Vec<u32>)> {
+        self.lookup_feature_with_cf(feature_hash)
+            .map(|(df, _, postings)| (df, postings))
+    }
+
+    fn category(&self, cat_id: u32) -> Option<BinaryCategory> {
+        let idx = cat_id as usize;
+        if idx >= self.header.category_count {
+            return None;
+        }
+        if let Some(&c) = self.cat_cache.get(idx) {
+            return Some(c);
+        }
+        let mut raw = [0_u8; CATEGORY_RECORD_SIZE];
+        let offset = self.header.categories_offset + (idx * CATEGORY_RECORD_SIZE) as u64;
+        self.read_exact_at(offset, &mut raw).ok()?;
+        Some(decode_category(&raw))
+    }
+
+    fn category_vector(&self, cat_id: u32) -> Option<Vec<f32>> {
+        if (cat_id as usize) >= self.header.category_count {
+            return None;
+        }
+        let dim = self.header.dimensions;
+        let mut raw = vec![0_u8; dim * 4];
+        let offset = self.header.category_vectors_offset + u64::from(cat_id) * (dim as u64) * 4;
+        self.read_exact_at(offset, &mut raw).ok()?;
+        let vec = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        Some(vec)
+    }
+
+    fn category_name(&self, cat_id: u32) -> Option<String> {
+        let cat = self.category(cat_id)?;
+        if cat.name_len == 0 {
+            return None;
+        }
+        let mut raw = vec![0_u8; cat.name_len as usize];
+        self.read_exact_at(
+            self.header.category_names_offset + cat.name_offset,
+            &mut raw,
+        )
+        .ok()?;
+        String::from_utf8(raw).ok()
+    }
+
+    fn category_and_major_of_node(&self, node_id: u32) -> Option<(u32, u32)> {
+        if self.header.category_count == 0 {
+            return None;
+        }
+        if !self.cat_cache.is_empty() {
+            // node_start 昇順なので O(log C) 二分探索（0 syscall）
+            let pos = self.cat_cache.partition_point(|c| c.node_end <= node_id);
+            let cat = self.cat_cache.get(pos)?;
+            if node_id >= cat.node_start && node_id < cat.node_end {
+                return Some((cat.category_id, cat.major_id));
+            }
+            return None;
+        }
+        let node = self.node(node_id)?;
+        let cat = self.category(node.category)?;
+        Some((cat.category_id, cat.major_id))
+    }
+
+    fn node(&self, node_id: u32) -> Option<BinaryNode> {
+        if (node_id as usize) >= self.header.node_count {
+            return None;
+        }
+        let mut raw = [0_u8; NODE_RECORD_SIZE];
+        let offset = self.header.nodes_offset + u64::from(node_id) * NODE_RECORD_SIZE as u64;
+        self.read_exact_at(offset, &mut raw).ok()?;
+        Some(decode_node(&raw))
+    }
+
+    fn vector(&self, node_id: u32) -> Option<Vec<f32>> {
+        if (node_id as usize) >= self.header.node_count {
+            return None;
+        }
+        let dim = self.header.dimensions;
+        let mut raw = vec![0_u8; dim * 4];
+        let offset = self.header.vectors_offset + u64::from(node_id) * (dim as u64) * 4;
+        self.read_exact_at(offset, &mut raw).ok()?;
+        let vec = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        Some(vec)
+    }
+
+    fn edges_of(&self, node_id: u32) -> Vec<BinaryEdge> {
+        let Some(node) = self.node(node_id) else {
+            return Vec::new();
+        };
+        let len = usize::from(node.edge_len);
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut raw = vec![0_u8; len * EDGE_RECORD_SIZE];
+        let offset =
+            self.header.edges_offset + u64::from(node.edge_start) * EDGE_RECORD_SIZE as u64;
+        if self.read_exact_at(offset, &mut raw).is_err() {
+            return Vec::new();
+        }
+        raw.as_chunks::<EDGE_RECORD_SIZE>()
+            .0
+            .iter()
+            .map(|c| decode_edge(c))
+            .collect()
+    }
+
+    fn read_payload(&self, node_id: u32) -> io::Result<NodePayload> {
         let node = self.node(node_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("unknown node {node_id}"))
         })?;
-        let path = self.path.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "no backing file for payload")
-        })?;
-        let mut file = File::open(path)?;
-        file.seek(SeekFrom::Start(
-            self.payload_base_offset + node.payload_offset,
-        ))?;
         let mut buf = vec![0_u8; node.payload_len as usize];
-        file.read_exact(&mut buf)?;
+        self.read_exact_at(self.header.payloads_offset + node.payload_offset, &mut buf)?;
         serde_json::from_slice(&buf).map_err(io::Error::from)
     }
+}
 
-    /// `LOOPEB01` ファイルを開く（本文は読み込まず、軽量なバイナリ構造体群のみをロード）。
+struct MemoryBacking {
+    dimensions: usize,
+    nodes: Vec<BinaryNode>,
+    vectors: Vec<Vec<f32>>,
+    edges: Vec<BinaryEdge>,
+    index: BTreeMap<u64, (u32, Vec<u32>)>,
+    payloads: Vec<Vec<u8>>,
+    /// クロスリンクの逆引き（既存記憶DBノード `(db_name, node_id)` → 追加記憶DBノードID列）。
+    reverse_cross_links: BTreeMap<(String, u32), Vec<u32>>,
+    /// 順方向クロスリンク（追加記憶DBノードID → 既存記憶DBノード群）。
+    forward_cross_links: BTreeMap<u32, Vec<CrossLink>>,
+}
+
+impl MemoryBacking {
+    fn empty(dimensions: usize) -> Self {
+        Self {
+            dimensions,
+            nodes: Vec::new(),
+            vectors: Vec::new(),
+            edges: Vec::new(),
+            index: BTreeMap::new(),
+            payloads: Vec::new(),
+            reverse_cross_links: BTreeMap::new(),
+            forward_cross_links: BTreeMap::new(),
+        }
+    }
+}
+
+enum DbBacking {
+    Disk(DiskBacking),
+    Memory(MemoryBacking),
+}
+
+/// `LOOPEB02` 形式の記憶DB。
+///
+/// - `BinaryGraphDb::open` はオンデマンド・ディスク参照（読み取り専用の既存記憶DB向け、起動ほぼ0ms・超省メモリ）。
+/// - `BinaryGraphDb::create_empty` / `open_editable` は軽量な追記可能モード（追加記憶DB / `INJECT` 向け）。
+pub struct BinaryGraphDb {
+    path: Option<PathBuf>,
+    backing: DbBacking,
+}
+
+impl BinaryGraphDb {
+    /// ヘッダだけを読んで DB 仕様とサイズを即時検査する。
+    pub fn inspect_header(path: &Path) -> io::Result<DbHeaderInfo> {
+        check_loope_extension(path)?;
+        let meta = fs::metadata(path)?;
+        let mut file = File::open(path)?;
+        let h = read_and_parse_header(&mut file)?;
+        Ok(DbHeaderInfo {
+            format: if h.version >= BINARY_VERSION {
+                "LOOPEB03".to_string()
+            } else {
+                "LOOPEB02".to_string()
+            },
+            version: h.version,
+            dimensions: h.dimensions,
+            node_count: h.node_count,
+            edge_count: h.edge_count,
+            bucket_count: h.bucket_count,
+            posting_count: h.posting_count,
+            category_count: h.category_count,
+            major_count: h.major_count,
+            file_bytes: meta.len(),
+        })
+    }
+
+    /// 読み取り専用の既存記憶DBとして開く（全配列をRAM展開せずオンデマンド参照）。
     pub fn open(path: &Path) -> io::Result<Self> {
         check_loope_extension(path)?;
         let mut file = File::open(path)?;
-        let mut header = [0_u8; HEADER_SIZE];
-        file.read_exact(&mut header)?;
-        if &header[0..8] != BINARY_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid LOOPEB01 magic header",
-            ));
-        }
-        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-        if version != BINARY_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported LOOPEB01 version {version}"),
-            ));
-        }
-        let node_count = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
-        let edge_count = u64::from_le_bytes(header[16..24].try_into().unwrap()) as usize;
-        let bucket_count = u32::from_le_bytes(header[24..28].try_into().unwrap()) as usize;
-        let posting_count = u64::from_le_bytes(header[28..36].try_into().unwrap()) as usize;
-        let nodes_offset = u64::from_le_bytes(header[36..44].try_into().unwrap());
-        let edges_offset = u64::from_le_bytes(header[44..52].try_into().unwrap());
-        let index_offset = u64::from_le_bytes(header[52..60].try_into().unwrap());
-        let payload_offset_low = u32::from_le_bytes(header[60..64].try_into().unwrap());
+        let header = read_and_parse_header(&mut file)?;
 
-        let mut nodes_raw = vec![0_u8; node_count * NODE_RECORD_SIZE];
-        file.seek(SeekFrom::Start(nodes_offset))?;
-        file.read_exact(&mut nodes_raw)?;
-        let mut nodes = Vec::with_capacity(node_count);
-        for chunk in nodes_raw.as_chunks::<NODE_RECORD_SIZE>().0 {
-            nodes.push(decode_node(chunk));
+        // 軽量ピボット表のみ事前構築（最大 1024 件 = 約 16 KB）
+        let mut pivots = Vec::new();
+        if header.bucket_count > 0 {
+            let step = (header.bucket_count / PIVOT_TARGET_COUNT).max(1);
+            let mut raw = [0_u8; BUCKET_RECORD_SIZE];
+            let mut idx = 0_usize;
+            while idx < header.bucket_count {
+                let offset = header.buckets_offset + (idx * BUCKET_RECORD_SIZE) as u64;
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut raw)?;
+                let b = decode_bucket(&raw);
+                pivots.push((b.feature_hash, idx));
+                idx += step;
+            }
         }
-        drop(nodes_raw);
 
-        let mut edges_raw = vec![0_u8; edge_count * EDGE_RECORD_SIZE];
-        file.seek(SeekFrom::Start(edges_offset))?;
-        file.read_exact(&mut edges_raw)?;
-        let mut edges = Vec::with_capacity(edge_count);
-        for chunk in edges_raw.as_chunks::<EDGE_RECORD_SIZE>().0 {
-            edges.push(decode_edge(chunk));
-        }
-        drop(edges_raw);
-
-        let mut buckets_raw = vec![0_u8; bucket_count * BUCKET_RECORD_SIZE];
-        file.seek(SeekFrom::Start(index_offset))?;
-        file.read_exact(&mut buckets_raw)?;
-        let mut buckets = Vec::with_capacity(bucket_count);
-        for chunk in buckets_raw.as_chunks::<BUCKET_RECORD_SIZE>().0 {
-            buckets.push(decode_bucket(chunk));
-        }
-        drop(buckets_raw);
-
-        let mut postings_raw = vec![0_u8; posting_count * 4];
-        file.read_exact(&mut postings_raw)?;
-        let mut postings = Vec::with_capacity(posting_count);
-        for &chunk in postings_raw.as_chunks::<4>().0 {
-            postings.push(u32::from_le_bytes(chunk));
-        }
-        drop(postings_raw);
-
-        let payload_base_offset =
-            index_offset + (bucket_count * BUCKET_RECORD_SIZE) as u64 + (posting_count * 4) as u64;
-        if (payload_base_offset as u32) != payload_offset_low {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "corrupted LOOPEB01 payload offset checksum",
-            ));
+        // カテゴリ数が軽量な場合のみパーティション範囲表を RAM キャッシュ（<= 224 KB）
+        let mut cat_cache = Vec::new();
+        if header.category_count > 0 && header.category_count <= RAM_CATEGORY_CACHE_LIMIT {
+            let mut raw = vec![0_u8; header.category_count * CATEGORY_RECORD_SIZE];
+            file.seek(SeekFrom::Start(header.categories_offset))?;
+            file.read_exact(&mut raw)?;
+            cat_cache = raw
+                .as_chunks::<CATEGORY_RECORD_SIZE>()
+                .0
+                .iter()
+                .map(|c| decode_category(c))
+                .collect();
         }
 
         Ok(Self {
             path: Some(path.to_path_buf()),
-            payload_base_offset,
-            nodes,
-            edges,
-            buckets,
-            postings,
-            inline_payloads: BTreeMap::new(),
+            backing: DbBacking::Disk(DiskBacking {
+                #[cfg(unix)]
+                file,
+                #[cfg(not(unix))]
+                file: Mutex::new(file),
+                header,
+                pivots,
+                cat_cache,
+            }),
         })
     }
 
-    /// 既存 DB に新しいノードを動的注入（`INJECT`）し、指定ノード群と双方向関連エッジを張る。
+    /// 空の書き込み可能な追加記憶DBを次元数 `D` で新規作成する。
+    pub fn create_empty(dimensions: usize) -> io::Result<Self> {
+        if dimensions == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dimensions must be positive",
+            ));
+        }
+        Ok(Self {
+            path: None,
+            backing: DbBacking::Memory(MemoryBacking::empty(dimensions)),
+        })
+    }
+
+    /// 既存の軽量 `.loope` ファイルを追加書き込み可能（`INJECT` 用）なメモリ表現として開く。
+    pub fn open_editable(path: &Path) -> io::Result<Self> {
+        let disk = Self::open(path)?;
+        let dim = disk.dimensions();
+        let node_count = disk.node_count();
+        let mut mem = MemoryBacking::empty(dim);
+
+        if let DbBacking::Disk(d) = &disk.backing {
+            for nid in 0..node_count as u32 {
+                let node = d.node(nid).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing node in editable open")
+                })?;
+                let vec = d.vector(nid).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing vector in editable open",
+                    )
+                })?;
+                let edges = d.edges_of(nid);
+                let edge_start = mem.edges.len() as u32;
+                let edge_len = edges.len().min(u8::MAX as usize) as u8;
+                mem.edges.extend_from_slice(&edges[..usize::from(edge_len)]);
+
+                let mut payload_bytes = vec![0_u8; node.payload_len as usize];
+                d.read_exact_at(
+                    d.header.payloads_offset + node.payload_offset,
+                    &mut payload_bytes,
+                )?;
+                if let Ok(parsed) = serde_json::from_slice::<NodePayload>(&payload_bytes)
+                    && !parsed.cross_links.is_empty()
+                {
+                    for cl in &parsed.cross_links {
+                        mem.reverse_cross_links
+                            .entry((cl.target_db.clone(), cl.target_node_id))
+                            .or_default()
+                            .push(nid);
+                    }
+                    mem.forward_cross_links.insert(nid, parsed.cross_links);
+                }
+
+                mem.nodes.push(BinaryNode {
+                    edge_start,
+                    edge_len,
+                    payload_offset: 0,
+                    ..node
+                });
+                mem.vectors.push(vec);
+                mem.payloads.push(payload_bytes);
+            }
+
+            for b_idx in 0..d.header.bucket_count {
+                let bucket = d.read_bucket(b_idx)?;
+                let len = usize::from(bucket.len);
+                let mut raw = vec![0_u8; len * 4];
+                d.read_exact_at(
+                    d.header.postings_offset + u64::from(bucket.start) * 4,
+                    &mut raw,
+                )?;
+                let list = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect();
+                mem.index.insert(bucket.feature_hash, (bucket.df, list));
+            }
+        }
+
+        Ok(Self {
+            path: Some(path.to_path_buf()),
+            backing: DbBacking::Memory(mem),
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn dimensions(&self) -> usize {
+        match &self.backing {
+            DbBacking::Disk(d) => d.header.dimensions,
+            DbBacking::Memory(m) => m.dimensions,
+        }
+    }
+
+    pub fn node_count(&self) -> usize {
+        match &self.backing {
+            DbBacking::Disk(d) => d.header.node_count,
+            DbBacking::Memory(m) => m.nodes.len(),
+        }
+    }
+
+    pub fn edge_count(&self) -> usize {
+        match &self.backing {
+            DbBacking::Disk(d) => d.header.edge_count,
+            DbBacking::Memory(m) => m.edges.len(),
+        }
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        match &self.backing {
+            DbBacking::Disk(d) => d.header.bucket_count,
+            DbBacking::Memory(m) => m.index.len(),
+        }
+    }
+
+    pub fn category_count(&self) -> usize {
+        match &self.backing {
+            DbBacking::Disk(d) => d.header.category_count,
+            DbBacking::Memory(_) => 0,
+        }
+    }
+
+    pub fn major_count(&self) -> usize {
+        match &self.backing {
+            DbBacking::Disk(d) => d.header.major_count,
+            DbBacking::Memory(_) => 0,
+        }
+    }
+
+    pub fn category(&self, cat_id: u32) -> Option<BinaryCategory> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.category(cat_id),
+            DbBacking::Memory(_) => None,
+        }
+    }
+
+    pub fn category_vector(&self, cat_id: u32) -> Option<Vec<f32>> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.category_vector(cat_id),
+            DbBacking::Memory(_) => None,
+        }
+    }
+
+    pub fn category_name(&self, cat_id: u32) -> Option<String> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.category_name(cat_id),
+            DbBacking::Memory(_) => None,
+        }
+    }
+
+    pub fn category_and_major_of_node(&self, node_id: u32) -> Option<(u32, u32)> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.category_and_major_of_node(node_id),
+            DbBacking::Memory(_) => None,
+        }
+    }
+
+    /// 特徴ハッシュを O(log M) 二分探索で引き `(df, cf, postings)` を返す。
+    pub fn lookup_feature_with_cf(&self, feature_hash: u64) -> Option<(u32, u16, Vec<u32>)> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.lookup_feature_with_cf(feature_hash),
+            DbBacking::Memory(m) => m
+                .index
+                .get(&feature_hash)
+                .map(|(df, list)| (*df, 1, list.clone())),
+        }
+    }
+
+    pub fn is_editable(&self) -> bool {
+        matches!(self.backing, DbBacking::Memory(_))
+    }
+
+    pub fn node(&self, node_id: u32) -> Option<BinaryNode> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.node(node_id),
+            DbBacking::Memory(m) => m.nodes.get(node_id as usize).copied(),
+        }
+    }
+
+    pub fn vector(&self, node_id: u32) -> Option<Vec<f32>> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.vector(node_id),
+            DbBacking::Memory(m) => m.vectors.get(node_id as usize).cloned(),
+        }
+    }
+
+    pub fn edges_of(&self, node_id: u32) -> Vec<BinaryEdge> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.edges_of(node_id),
+            DbBacking::Memory(m) => {
+                let Some(node) = m.nodes.get(node_id as usize) else {
+                    return Vec::new();
+                };
+                let start = node.edge_start as usize;
+                let end = start.saturating_add(usize::from(node.edge_len));
+                m.edges.get(start..end).unwrap_or(&[]).to_vec()
+            }
+        }
+    }
+
+    /// 特徴ハッシュを O(log M) 二分探索で引く（全件 Top-K スキャンなし）。
+    pub fn lookup_feature(&self, feature_hash: u64) -> Option<(u32, Vec<u32>)> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.lookup_feature(feature_hash),
+            DbBacking::Memory(m) => m
+                .index
+                .get(&feature_hash)
+                .map(|(df, list)| (*df, list.clone())),
+        }
+    }
+
+    /// 確定・訪問したノードの本文だけを遅延読み込みする。
+    pub fn read_payload(&self, node_id: u32) -> io::Result<NodePayload> {
+        match &self.backing {
+            DbBacking::Disk(d) => d.read_payload(node_id),
+            DbBacking::Memory(m) => {
+                let bytes = m.payloads.get(node_id as usize).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("unknown node {node_id}"))
+                })?;
+                serde_json::from_slice(bytes).map_err(io::Error::from)
+            }
+        }
+    }
+
+    fn forward_cross_links(&self, node_id: u32) -> &[CrossLink] {
+        match &self.backing {
+            DbBacking::Memory(m) => m
+                .forward_cross_links
+                .get(&node_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            DbBacking::Disk(_) => &[],
+        }
+    }
+
+    fn reverse_cross_links(&self, target_db: &str, target_node_id: u32) -> &[u32] {
+        match &self.backing {
+            DbBacking::Memory(m) => m
+                .reverse_cross_links
+                .get(&(target_db.to_string(), target_node_id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            DbBacking::Disk(_) => &[],
+        }
+    }
+
+    /// 書き込み可能な追加記憶DBに新しいノードを動的注入（`INJECT`）する。
     pub fn inject_node(
         &mut self,
         title: String,
         body: String,
         prompt: String,
         kind: NodeKind,
-        link_targets: &[u32],
+        local_link_targets: &[u32],
+        cross_links: Vec<CrossLink>,
     ) -> io::Result<u32> {
-        let new_id = self.nodes.len() as u32;
+        let DbBacking::Memory(m) = &mut self.backing else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot inject into read-only base DB; mount an editable overlay DB instead",
+            ));
+        };
+
+        let new_id = m.nodes.len() as u32;
         let head_text = format!("{title} {prompt}");
         let features = extract_weighted_text_features(&head_text, &body);
         let combined = format!("{head_text} {body}");
         let energy_milli = estimate_structural_energy(&combined);
-        let total_docs = (self.nodes.len() + 1) as f64;
+        let total_docs = (m.nodes.len() + 1) as f64;
+
         let mut weighted_features = Vec::new();
         for (hash, tf_weight) in &features {
-            let df = self.lookup_feature(*hash).map_or(1, |(d, _)| d + 1);
-            let idf = ((total_docs + 1.0) / (f64::from(df) + 1.0)).ln();
+            let df = m.index.get(hash).map_or(1, |(d, _)| d + 1);
+            let idf = ((total_docs + 1.0) / (f64::from(df) + 1.0)).ln().max(0.2);
             weighted_features.push((*hash, *tf_weight * idf));
         }
-        let signature = compute_simhash(&weighted_features);
+        let vector = compute_f32_vector(&weighted_features, m.dimensions);
 
         let payload = NodePayload {
             title,
             body,
             prompt,
+            cross_links: cross_links.clone(),
         };
         let payload_bytes = serde_json::to_vec(&payload)?;
         let payload_len = payload_bytes.len() as u32;
-        self.inline_payloads.insert(new_id, payload_bytes);
+        m.payloads.push(payload_bytes);
 
-        let category = link_targets
+        if !cross_links.is_empty() {
+            for cl in &cross_links {
+                m.reverse_cross_links
+                    .entry((cl.target_db.clone(), cl.target_node_id))
+                    .or_default()
+                    .push(new_id);
+            }
+            m.forward_cross_links.insert(new_id, cross_links);
+        }
+
+        let category = local_link_targets
             .first()
-            .and_then(|&t| self.node(t))
+            .and_then(|&t| m.nodes.get(t as usize))
             .map_or(0, |n| n.category);
 
-        let edge_start = self.edges.len() as u32;
+        let edge_start = m.edges.len() as u32;
         let mut added_edges = 0_u8;
-        for &target in link_targets {
-            if (target as usize) < self.nodes.len() && added_edges < u8::MAX {
-                self.edges.push(BinaryEdge {
+        for &target in local_link_targets {
+            if (target as usize) < m.nodes.len() && added_edges < u8::MAX {
+                m.edges.push(BinaryEdge {
                     target,
                     weight: 60_000,
                     kind: EdgeKind::Injected,
@@ -379,130 +1367,520 @@ impl BinaryGraphDb {
             }
         }
 
-        self.nodes.push(BinaryNode {
+        m.nodes.push(BinaryNode {
             external_id: fnv1a_bytes(format!("inject:{new_id}").as_bytes()),
             category,
             kind,
             edge_len: added_edges,
             energy_milli,
-            signature,
             edge_start,
             payload_len,
             payload_offset: 0,
         });
+        m.vectors.push(vector);
 
-        for &target in link_targets {
-            self.inject_edge(target, new_id, 60_000);
+        for &target in local_link_targets {
+            inject_edge_mem(m, target, new_id, 60_000);
         }
-        self.index_injected_features(new_id, &weighted_features);
+
+        let mut ranked = weighted_features;
+        for raw_key in [&payload.title, &payload.prompt] {
+            let norm = normalize_title_key(raw_key);
+            if !norm.is_empty() {
+                ranked.push((tagged_hash(TAG_LINK, norm.as_bytes()), 18.0));
+            }
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(64);
+        for (hash, _) in ranked {
+            let entry = m.index.entry(hash).or_insert_with(|| (0, Vec::new()));
+            entry.0 = entry.0.saturating_add(1);
+            if !entry.1.contains(&new_id) && entry.1.len() < u16::MAX as usize {
+                entry.1.push(new_id);
+            }
+        }
 
         Ok(new_id)
     }
 
-    /// 既存ノード間に有向エッジを追加する。
-    pub fn inject_edge(&mut self, from: u32, to: u32, weight: u16) -> bool {
-        let (Some(src), Some(_)) = (self.node(from).copied(), self.node(to)) else {
-            return false;
-        };
-        if from == to || src.edge_len == u8::MAX {
-            return false;
-        }
-        let existing = self.edges_of(from).to_vec();
-        if existing.iter().any(|e| e.target == to) {
-            return false;
-        }
-        let new_start = self.edges.len() as u32;
-        self.edges.extend_from_slice(&existing);
-        self.edges.push(BinaryEdge {
-            target: to,
-            weight,
-            kind: EdgeKind::Injected,
-        });
-        if let Some(node) = self.nodes.get_mut(from as usize) {
-            node.edge_start = new_start;
-            node.edge_len = (existing.len() + 1) as u8;
-        }
-        true
-    }
-
-    fn index_injected_features(&mut self, node_id: u32, weighted_features: &[(u64, f64)]) {
-        let mut ranked = weighted_features.to_vec();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ranked.truncate(64);
-
-        let mut map: BTreeMap<u64, (u32, Vec<u32>)> = BTreeMap::new();
-        for bucket in &self.buckets {
-            let start = bucket.start as usize;
-            let end = start + usize::from(bucket.len);
-            let list = self.postings.get(start..end).unwrap_or(&[]).to_vec();
-            map.insert(bucket.feature_hash, (bucket.df, list));
-        }
-        for (hash, _) in ranked {
-            let entry = map.entry(hash).or_insert_with(|| (0, Vec::new()));
-            entry.0 = entry.0.saturating_add(1);
-            if !entry.1.contains(&node_id) && entry.1.len() < u16::MAX as usize {
-                entry.1.push(node_id);
-            }
-        }
-        let (buckets, postings) = flatten_index(map);
-        self.buckets = buckets;
-        self.postings = postings;
-    }
-
-    /// 現在の `BinaryGraphDb` を単一の `LOOPEB01` ファイルへアトミック保存する。
-    pub fn save(&self, out_path: &Path) -> io::Result<()> {
+    /// 書き込み可能な追加記憶DBを単一の `LOOPEB02` ファイルへアトミック保存する。
+    pub fn save(&mut self, out_path: &Path) -> io::Result<()> {
         check_loope_extension(out_path)?;
+        let DbBacking::Memory(m) = &self.backing else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot save a read-only disk-backed DB",
+            ));
+        };
+
         let temp_payload = make_temp_path(out_path, "savepayload");
+        let temp_vec = make_temp_path(out_path, "savevec");
         let mut payload_writer = BufWriter::with_capacity(256 * 1024, File::create(&temp_payload)?);
-        let mut source_file = self.path.as_ref().map(File::open).transpose()?;
+        let mut vec_writer = BufWriter::with_capacity(256 * 1024, File::create(&temp_vec)?);
 
         let mut compact_edges = Vec::new();
-        let mut updated_nodes = self.nodes.clone();
+        let mut updated_nodes = m.nodes.clone();
         let mut current_payload_offset = 0_u64;
 
         for (idx, node) in updated_nodes.iter_mut().enumerate() {
-            let id = idx as u32;
             let start = node.edge_start as usize;
             let end = start + usize::from(node.edge_len);
-            let slice = self.edges.get(start..end).unwrap_or(&[]);
+            let slice = m.edges.get(start..end).unwrap_or(&[]);
             node.edge_start = compact_edges.len() as u32;
             node.edge_len = slice.len().min(u8::MAX as usize) as u8;
             compact_edges.extend_from_slice(&slice[..usize::from(node.edge_len)]);
 
-            if let Some(bytes) = self.inline_payloads.get(&id) {
-                payload_writer.write_all(bytes)?;
-                node.payload_offset = current_payload_offset;
-                node.payload_len = bytes.len() as u32;
-                current_payload_offset += bytes.len() as u64;
-            } else if let Some(file) = source_file.as_mut() {
-                file.seek(SeekFrom::Start(
-                    self.payload_base_offset + node.payload_offset,
-                ))?;
-                let mut buf = vec![0_u8; node.payload_len as usize];
-                file.read_exact(&mut buf)?;
-                payload_writer.write_all(&buf)?;
-                node.payload_offset = current_payload_offset;
-                current_payload_offset += buf.len() as u64;
-            } else {
-                payload_writer.write_all(b"{}")?;
-                node.payload_offset = current_payload_offset;
-                node.payload_len = 2;
-                current_payload_offset += 2;
+            for &v in &m.vectors[idx] {
+                vec_writer.write_all(&v.to_le_bytes())?;
             }
+
+            let p_bytes = &m.payloads[idx];
+            payload_writer.write_all(p_bytes)?;
+            node.payload_offset = current_payload_offset;
+            node.payload_len = p_bytes.len() as u32;
+            current_payload_offset += p_bytes.len() as u64;
         }
         payload_writer.flush()?;
+        vec_writer.flush()?;
         drop(payload_writer);
+        drop(vec_writer);
 
-        let res = write_loopeb01_with_payload_file(
+        let (buckets, postings) = flatten_index(&m.index);
+        let empty_cat_vec = make_temp_path(out_path, "savecatvec");
+        let _ = File::create(&empty_cat_vec)?;
+        let res = write_loopeb03_files(
             out_path,
+            m.dimensions,
             &updated_nodes,
+            &temp_vec,
             &compact_edges,
-            &self.buckets,
-            &self.postings,
+            &buckets,
+            &postings,
             &temp_payload,
+            &[],
+            0,
+            &empty_cat_vec,
+            &[],
         );
         let _ = fs::remove_file(&temp_payload);
+        let _ = fs::remove_file(&temp_vec);
+        let _ = fs::remove_file(&empty_cat_vec);
+        if res.is_ok() {
+            self.path = Some(out_path.to_path_buf());
+        }
         res
+    }
+}
+
+fn inject_edge_mem(m: &mut MemoryBacking, from: u32, to: u32, weight: u16) -> bool {
+    let Some(src) = m.nodes.get(from as usize).copied() else {
+        return false;
+    };
+    if (to as usize) >= m.nodes.len() || from == to || src.edge_len == u8::MAX {
+        return false;
+    }
+    let start = src.edge_start as usize;
+    let end = start + usize::from(src.edge_len);
+    let existing = m.edges.get(start..end).unwrap_or(&[]).to_vec();
+    if existing.iter().any(|e| e.target == to) {
+        return false;
+    }
+    let new_start = m.edges.len() as u32;
+    m.edges.extend_from_slice(&existing);
+    m.edges.push(BinaryEdge {
+        target: to,
+        weight,
+        kind: EdgeKind::Injected,
+    });
+    if let Some(node) = m.nodes.get_mut(from as usize) {
+        node.edge_start = new_start;
+        node.edge_len = (existing.len() + 1) as u8;
+    }
+    true
+}
+
+/// マウントされた記憶DBの役割（読み取り専用の既存記憶DBか、書き込み可能な追加記憶DBか）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountRole {
+    Base,
+    Overlay,
+}
+
+/// マウントされた記憶DBの言語区分（推論時の `LanguageCategoryDb` ルーティング用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountLang {
+    Any,
+    Ja,
+    En,
+}
+
+impl MountLang {
+    pub fn matches(self, query_lang: Self) -> bool {
+        self == Self::Any || query_lang == Self::Any || self == query_lang
+    }
+
+    pub fn parse_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "ja" | "jp" => Some(Self::Ja),
+            "en" => Some(Self::En),
+            "any" | "all" => Some(Self::Any),
+            _ => None,
+        }
+    }
+}
+
+/// 入力文字列の文字種から言語区分を判定する。
+pub fn detect_query_language(text: &str) -> MountLang {
+    let mut has_ja = false;
+    let mut has_latin = false;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0x3040..=0x309F).contains(&cp)
+            || (0x30A0..=0x30FF).contains(&cp)
+            || (0xFF66..=0xFF9F).contains(&cp)
+            || (0x4E00..=0x9FFF).contains(&cp)
+            || (0x3400..=0x4DBF).contains(&cp)
+        {
+            has_ja = true;
+            break;
+        }
+        if ch.is_ascii_alphabetic() {
+            has_latin = true;
+        }
+    }
+    if has_ja {
+        MountLang::Ja
+    } else if has_latin {
+        MountLang::En
+    } else {
+        MountLang::Any
+    }
+}
+
+/// DB 名・ファイル名から言語区分を自動推定する。
+pub fn infer_lang_from_name(name: &str) -> MountLang {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("jawiki")
+        || lower.contains("-ja")
+        || lower.contains("_ja")
+        || lower.ends_with(".ja")
+        || lower == "ja"
+    {
+        MountLang::Ja
+    } else if lower.contains("enwiki")
+        || lower.contains("-en")
+        || lower.contains("_en")
+        || lower.contains("dialogue-train")
+        || lower.contains("dialogue-test")
+        || lower.contains("tinychat")
+        || lower == "en"
+    {
+        MountLang::En
+    } else {
+        MountLang::Any
+    }
+}
+
+/// マウント状態の概要。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountedDbInfo {
+    pub name: String,
+    pub role: MountRole,
+    pub lang: MountLang,
+    pub path: Option<String>,
+    pub dimensions: usize,
+    pub nodes: usize,
+    pub edges: usize,
+    pub buckets: usize,
+}
+
+/// 同じ次元数 `D` を持つ複数の既存記憶DB（`PreLearning`）と追加記憶DB（`PostLearning`）を
+/// 言語区分付きで統合マウントし、1つの論理記憶空間として横断参照するバンク。
+#[derive(Default)]
+pub struct MemoryBank {
+    dimensions: Option<usize>,
+    base_dbs: Vec<(String, MountLang, BinaryGraphDb)>,
+    overlay: Option<(String, Option<PathBuf>, BinaryGraphDb)>,
+}
+
+impl MemoryBank {
+    pub fn with_dimensions(dimensions: usize) -> io::Result<Self> {
+        if dimensions == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dimensions must be positive",
+            ));
+        }
+        Ok(Self {
+            dimensions: Some(dimensions),
+            base_dbs: Vec::new(),
+            overlay: None,
+        })
+    }
+
+    pub fn dimensions(&self) -> usize {
+        self.dimensions.unwrap_or(DEFAULT_DIMENSIONS)
+    }
+
+    fn enforce_dimensions(&mut self, incoming: usize) -> io::Result<()> {
+        match self.dimensions {
+            None => {
+                self.dimensions = Some(incoming);
+                Ok(())
+            }
+            Some(expected) if expected == incoming => Ok(()),
+            Some(expected) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("dimension mismatch: bank is {expected}D, mounted DB is {incoming}D"),
+            )),
+        }
+    }
+
+    /// 既存記憶DB（読み取り専用・オンデマンド参照）をマウントする（言語は名前から自動推定）。
+    pub fn mount_base_file(&mut self, name: impl Into<String>, path: &Path) -> io::Result<()> {
+        let name = name.into();
+        let lang = infer_lang_from_name(&name);
+        self.mount_base_file_with_lang(name, path, lang)
+    }
+
+    /// 既存記憶DBを言語区分を明示してマウントする。
+    pub fn mount_base_file_with_lang(
+        &mut self,
+        name: impl Into<String>,
+        path: &Path,
+        lang: MountLang,
+    ) -> io::Result<()> {
+        let db = BinaryGraphDb::open(path)?;
+        self.mount_base_db_with_lang(name, db, lang)
+    }
+
+    pub fn mount_base_db(&mut self, name: impl Into<String>, db: BinaryGraphDb) -> io::Result<()> {
+        let name = name.into();
+        let lang = infer_lang_from_name(&name);
+        self.mount_base_db_with_lang(name, db, lang)
+    }
+
+    pub fn mount_base_db_with_lang(
+        &mut self,
+        name: impl Into<String>,
+        db: BinaryGraphDb,
+        lang: MountLang,
+    ) -> io::Result<()> {
+        self.enforce_dimensions(db.dimensions())?;
+        self.base_dbs.push((name.into(), lang, db));
+        Ok(())
+    }
+
+    /// 追加記憶DB（書き込み可能、言語区分 `Any`）をマウントする。ファイルが未作成なら空で初期化する。
+    pub fn mount_overlay_file(&mut self, name: impl Into<String>, path: &Path) -> io::Result<()> {
+        check_loope_extension(path)?;
+        let db = if path.exists() {
+            BinaryGraphDb::open_editable(path)?
+        } else {
+            BinaryGraphDb::create_empty(self.dimensions())?
+        };
+        self.enforce_dimensions(db.dimensions())?;
+        self.overlay = Some((name.into(), Some(path.to_path_buf()), db));
+        Ok(())
+    }
+
+    /// インメモリの追加記憶DBをマウントする（ファイル未紐付け）。
+    pub fn mount_overlay_memory(&mut self, name: impl Into<String>) -> io::Result<()> {
+        let dim = self.dimensions();
+        let db = BinaryGraphDb::create_empty(dim)?;
+        self.overlay = Some((name.into(), None, db));
+        Ok(())
+    }
+
+    pub fn db_count(&self) -> usize {
+        self.base_dbs.len() + usize::from(self.overlay.is_some())
+    }
+
+    pub fn total_nodes(&self) -> usize {
+        let base: usize = self.base_dbs.iter().map(|(_, _, db)| db.node_count()).sum();
+        let ov = self
+            .overlay
+            .as_ref()
+            .map_or(0, |(_, _, db)| db.node_count());
+        base + ov
+    }
+
+    pub fn db_by_index(&self, idx: usize) -> Option<(&str, MountRole, &BinaryGraphDb)> {
+        if idx < self.base_dbs.len() {
+            let (name, _, db) = &self.base_dbs[idx];
+            return Some((name.as_str(), MountRole::Base, db));
+        }
+        if idx == self.base_dbs.len()
+            && let Some((name, _, db)) = &self.overlay
+        {
+            return Some((name.as_str(), MountRole::Overlay, db));
+        }
+        None
+    }
+
+    pub fn db_lang(&self, idx: usize) -> MountLang {
+        if idx < self.base_dbs.len() {
+            return self.base_dbs[idx].1;
+        }
+        MountLang::Any
+    }
+
+    pub fn db_index_by_name(&self, name: &str) -> Option<usize> {
+        if let Some(pos) = self.base_dbs.iter().position(|(n, _, _)| n == name) {
+            return Some(pos);
+        }
+        if let Some((ov_name, _, _)) = &self.overlay
+            && ov_name == name
+        {
+            return Some(self.base_dbs.len());
+        }
+        None
+    }
+
+    pub fn overlay_index(&self) -> Option<usize> {
+        self.overlay.as_ref().map(|_| self.base_dbs.len())
+    }
+
+    pub fn summary(&self) -> Vec<MountedDbInfo> {
+        let mut out = Vec::with_capacity(self.db_count());
+        for (name, lang, db) in &self.base_dbs {
+            out.push(MountedDbInfo {
+                name: name.clone(),
+                role: MountRole::Base,
+                lang: *lang,
+                path: db.path().map(|p| p.display().to_string()),
+                dimensions: db.dimensions(),
+                nodes: db.node_count(),
+                edges: db.edge_count(),
+                buckets: db.bucket_count(),
+            });
+        }
+        if let Some((name, path, db)) = &self.overlay {
+            out.push(MountedDbInfo {
+                name: name.clone(),
+                role: MountRole::Overlay,
+                lang: MountLang::Any,
+                path: path.as_ref().map(|p| p.display().to_string()),
+                dimensions: db.dimensions(),
+                nodes: db.node_count(),
+                edges: db.edge_count(),
+                buckets: db.bucket_count(),
+            });
+        }
+        out
+    }
+
+    /// 既存記憶DBを一切変更せず、追加記憶DBへ新規ノードとクロスリンクを追記・保存する。
+    pub fn inject_into_overlay(&mut self, input: PostLearnInput) -> io::Result<u32> {
+        if self.overlay.is_none() {
+            self.mount_overlay_memory("overlay")?;
+        }
+        let (_, path_opt, db) = self.overlay.as_mut().expect("overlay initialized");
+        let new_id = db.inject_node(
+            input.title,
+            input.body,
+            input.prompt,
+            input.kind,
+            &input.local_links,
+            input.cross_links,
+        )?;
+        if let Some(path) = path_opt.as_ref() {
+            db.save(path)?;
+        }
+        Ok(new_id)
+    }
+
+    /// 指定ノードから別マウントDBへ渡るクロスリンク一覧を返す（順方向・逆方向の双方に対応）。
+    pub fn cross_links_from(&self, db_index: usize, node_id: u32) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        let Some((cur_name, role, cur_db)) = self.db_by_index(db_index) else {
+            return out;
+        };
+        match role {
+            MountRole::Overlay => {
+                for cl in cur_db.forward_cross_links(node_id) {
+                    if let Some(target_idx) = self.db_index_by_name(&cl.target_db) {
+                        out.push((target_idx, cl.target_node_id));
+                    }
+                }
+            }
+            MountRole::Base => {
+                if let Some((_, _, ov_db)) = &self.overlay
+                    && let Some(ov_idx) = self.overlay_index()
+                {
+                    for &ov_node_id in ov_db.reverse_cross_links(cur_name, node_id) {
+                        out.push((ov_idx, ov_node_id));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `PreLearning` トレイトの入力（既存記憶DBの事前コンパイル）。
+#[derive(Debug, Clone)]
+pub struct PreLearnInput {
+    pub sources: Vec<PathBuf>,
+    pub options: CompileOptions,
+    /// 教師あり校正で学習済みの `CompilerProfile`（任意）。
+    pub profile: Option<CompilerProfile>,
+}
+
+/// 既存記憶DB（読み取り専用 `.loope`）を構築する `PreLearning` 実装。
+#[derive(Default)]
+pub struct BinaryPreLearner {
+    pub last_report: Option<CompileReport>,
+}
+
+impl PreLearning<PathBuf> for BinaryPreLearner {
+    type Input = PreLearnInput;
+    type Error = io::Error;
+
+    fn pre_learn(&mut self, store: &mut PathBuf, input: Self::Input) -> Result<(), Self::Error> {
+        let refs: Vec<&Path> = input.sources.iter().map(PathBuf::as_path).collect();
+        let report = compile_paths_to_binary_with_profile(
+            &refs,
+            store.as_path(),
+            input.options,
+            input.profile.as_ref(),
+        )?;
+        self.last_report = Some(report);
+        Ok(())
+    }
+}
+
+/// `PostLearning` トレイトの入力（追加記憶DBへの動的 `INJECT`）。
+#[derive(Debug, Clone)]
+pub struct PostLearnInput {
+    pub title: String,
+    pub body: String,
+    pub prompt: String,
+    pub kind: NodeKind,
+    pub local_links: Vec<u32>,
+    pub cross_links: Vec<CrossLink>,
+}
+
+/// 追加記憶DBへ事後学習ノードを追記する `PostLearning` 実装。
+#[derive(Default)]
+pub struct OverlayPostLearner {
+    pub last_node_id: Option<u32>,
+}
+
+impl PostLearning<MemoryBank> for OverlayPostLearner {
+    type Input = PostLearnInput;
+    type Error = io::Error;
+
+    fn post_learn(
+        &mut self,
+        store: &mut MemoryBank,
+        input: Self::Input,
+    ) -> Result<(), Self::Error> {
+        let id = store.inject_into_overlay(input)?;
+        self.last_node_id = Some(id);
+        Ok(())
     }
 }
 
@@ -525,22 +1903,36 @@ struct StreamStager {
     payload_writer: BufWriter<File>,
     payload_offset: u64,
     nodes: Vec<StagedNode>,
-    /// 各ノードの特徴ハッシュ列（先頭 `entity_len` 件はエンティティ/リンク、残りはテキスト特徴）。
     feat_hashes: Vec<u64>,
-    /// 各特徴ハッシュに対応する TF・見出し重み（f32 で軽量保持）。
-    feat_weights: Vec<f32>,
-    /// 固定 16 MB の DF カウンタテーブル（数百万件でもメモリ膨張なし）。
+    /// 各特徴の重み（0.0..=20.0 を u16 へパック保持して省メモリ化）。
+    feat_weights_q: Vec<u16>,
     df_table: Vec<u32>,
-    /// 会話ターンなど同一シーケンスの隣接リンク。
     sequence_links: Vec<(u32, u32)>,
     last_in_group: HashMap<String, u32>,
+    seen_payload_hashes: HashSet<u64>,
     max_kept_features: usize,
     skip_disambiguation: bool,
+    min_quality: u8,
     skipped_disambiguation: usize,
+    profile: CompiledProfile,
+    /// 各ノードの明示的カテゴリ種（0 = なし、1..=K = `seed_cat_names[id - 1]`）。
+    seed_categories: Vec<u32>,
+    seed_cat_names: Vec<String>,
+    seed_cat_lookup: HashMap<String, u32>,
 }
 
 impl StreamStager {
-    fn new(out_path: &Path, options: CompileOptions) -> io::Result<Self> {
+    fn new(
+        out_path: &Path,
+        options: CompileOptions,
+        profile: Option<&CompilerProfile>,
+    ) -> io::Result<Self> {
+        if options.dimensions == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dimensions must be positive",
+            ));
+        }
         let payload_path = make_temp_path(out_path, "payloads");
         let file = File::create(&payload_path)?;
         Ok(Self {
@@ -549,23 +1941,55 @@ impl StreamStager {
             payload_offset: 0,
             nodes: Vec::new(),
             feat_hashes: Vec::new(),
-            feat_weights: Vec::new(),
+            feat_weights_q: Vec::new(),
             df_table: vec![0_u32; DF_TABLE_SIZE],
             sequence_links: Vec::new(),
             last_in_group: HashMap::new(),
+            seen_payload_hashes: HashSet::new(),
             max_kept_features: options.max_index_features_per_node.clamp(8, 128),
             skip_disambiguation: options.skip_disambiguation,
+            min_quality: options.min_quality,
             skipped_disambiguation: 0,
+            profile: CompiledProfile::from_option(profile),
+            seed_categories: Vec::new(),
+            seed_cat_names: Vec::new(),
+            seed_cat_lookup: HashMap::new(),
         })
     }
 
+    fn intern_seed_category(&mut self, name: Option<String>) -> u32 {
+        let Some(raw) = name else {
+            return 0;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.seed_cat_lookup.get(trimmed) {
+            return id;
+        }
+        let id = (self.seed_cat_names.len() + 1) as u32;
+        self.seed_cat_names.push(trimmed.to_string());
+        self.seed_cat_lookup.insert(trimmed.to_string(), id);
+        id
+    }
+
     fn push_prepared(&mut self, prep: PreparedItem) -> io::Result<()> {
+        // 同一ペイロード（重複会話ターン等）は自動排除
+        let payload_hash = fnv1a_bytes(&prep.payload_bytes);
+        if !self.seen_payload_hashes.insert(payload_hash) {
+            return Ok(());
+        }
+
         let node_id = self.nodes.len() as u32;
         if let Some(group) = prep.sequence_group
             && let Some(prev) = self.last_in_group.insert(group, node_id)
         {
             self.sequence_links.push((prev, node_id));
         }
+
+        let seed_cat = self.intern_seed_category(prep.category_hint);
+        self.seed_categories.push(seed_cat);
 
         let payload_offset = self.payload_offset;
         let payload_len = prep.payload_bytes.len() as u32;
@@ -574,11 +1998,15 @@ impl StreamStager {
 
         let feat_start = self.feat_hashes.len() as u32;
         let entity_len = prep.entity_hashes.len().min(32);
+        let entity_w = pack_weight_u16(3.0);
+        let link_w = pack_weight_u16(18.0);
         for &h in &prep.entity_hashes[..entity_len] {
             self.df_table[(h as usize) & DF_TABLE_MASK] =
                 self.df_table[(h as usize) & DF_TABLE_MASK].saturating_add(1);
             self.feat_hashes.push(h);
-            self.feat_weights.push(3.0);
+            let is_link = (h & TAG_MASK) == TAG_LINK;
+            self.feat_weights_q
+                .push(if is_link { link_w } else { entity_w });
         }
 
         let text_cap = self.max_kept_features.min(220 - entity_len);
@@ -587,7 +2015,7 @@ impl StreamStager {
             self.df_table[(h as usize) & DF_TABLE_MASK] =
                 self.df_table[(h as usize) & DF_TABLE_MASK].saturating_add(1);
             self.feat_hashes.push(h);
-            self.feat_weights.push(w);
+            self.feat_weights_q.push(pack_weight_u16(w));
         }
 
         self.nodes.push(StagedNode {
@@ -606,11 +2034,11 @@ impl StreamStager {
     fn finish(mut self, out_path: &Path, options: CompileOptions) -> io::Result<CompileReport> {
         self.payload_writer.flush()?;
         drop(self.payload_writer);
-        self.last_in_group.clear();
-        self.last_in_group.shrink_to_fit();
+        drop(self.last_in_group);
+        drop(self.seen_payload_hashes);
+        drop(self.seed_cat_lookup);
 
-        let n = self.nodes.len();
-        if n == 0 {
+        if self.nodes.is_empty() {
             let _ = fs::remove_file(&self.payload_path);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -618,19 +2046,30 @@ impl StreamStager {
             ));
         }
 
+        self.nodes.shrink_to_fit();
+        self.feat_hashes.shrink_to_fit();
+        self.feat_weights_q.shrink_to_fit();
+        self.sequence_links.shrink_to_fit();
+        self.seed_categories.shrink_to_fit();
+
+        let payload_path = self.payload_path;
+        let hyperparams = self.profile.hyperparams;
         let res = compile_staged_to_binary(
-            &self.nodes,
-            &self.feat_hashes,
-            &self.feat_weights,
-            &self.df_table,
-            &self.sequence_links,
-            &self.payload_path,
+            self.nodes,
+            self.feat_hashes,
+            self.feat_weights_q,
+            self.df_table,
+            self.sequence_links,
+            self.seed_categories,
+            self.seed_cat_names,
+            &payload_path,
             self.payload_offset,
             self.skipped_disambiguation,
             out_path,
             options,
+            hyperparams,
         );
-        let _ = fs::remove_file(&self.payload_path);
+        let _ = fs::remove_file(&payload_path);
         res
     }
 }
@@ -643,36 +2082,154 @@ struct PreparedItem {
     text_features: Vec<(u64, f32)>,
     payload_bytes: Vec<u8>,
     sequence_group: Option<String>,
+    category_hint: Option<String>,
 }
 
-fn prepare_source_item(item: SourceItem, max_text_features: usize) -> io::Result<PreparedItem> {
+fn prepare_source_item_with_profile(
+    item: SourceItem,
+    max_text_features: usize,
+    energy_override: Option<u16>,
+    profile: &CompiledProfile,
+) -> io::Result<Option<PreparedItem>> {
+    if profile.is_noise_item(&item) {
+        return Ok(None);
+    }
+
     let head = format!("{} {}", item.title, item.prompt);
-    let mut text_feats = extract_weighted_text_features(&head, &item.body);
-    // 見出し・高頻度語を先頭に残す（長い本文の末尾ノイズを切る）
+    let mut feat_map: BTreeMap<u64, f64> =
+        extract_weighted_text_features_with_hyperparams(&head, &item.body, &profile.hyperparams)
+            .into_iter()
+            .collect();
+
+    let mut ents = BTreeSet::new();
+    let mut category_hint: Option<String> = None;
+    for key in &item.entity_keys {
+        ents.insert(tagged_hash(TAG_ENTITY, key.as_bytes()));
+        if category_hint.is_none()
+            && let Some(rest) = key
+                .strip_prefix("cat:")
+                .or_else(|| key.strip_prefix("sup_cat:"))
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                category_hint = Some(trimmed.to_string());
+            }
+        }
+    }
+    for key in &item.link_keys {
+        let norm = normalize_title_key(key);
+        if !norm.is_empty() {
+            ents.insert(tagged_hash(TAG_LINK, norm.as_bytes()));
+        }
+    }
+    for raw_key in [&item.title, &item.prompt] {
+        let norm = normalize_title_key(raw_key);
+        if !norm.is_empty() {
+            let h = tagged_hash(TAG_LINK, norm.as_bytes());
+            if !profile.stop_hashes.contains(&h) {
+                ents.insert(h);
+            }
+        }
+    }
+
+    let combined = format!("{head} {}", item.body);
+
+    if profile.is_active {
+        if !profile.stop_hashes.is_empty() {
+            feat_map.retain(|h, _| !profile.stop_hashes.contains(h));
+        }
+        if !profile.weight_multipliers.is_empty() {
+            for (h, w) in &mut feat_map {
+                if let Some(&mult) = profile.weight_multipliers.get(h) {
+                    *w *= mult;
+                }
+            }
+        }
+        if !profile.trigger_hash_to_rules.is_empty() {
+            let mut matched_rules: Vec<usize> = Vec::new();
+            let mut lower_cache: Option<String> = None;
+            let current_hashes: Vec<u64> = feat_map.keys().copied().collect();
+            for h in current_hashes {
+                if let Some(cands) = profile.trigger_hash_to_rules.get(&h) {
+                    for &(rule_idx, maybe_trig) in cands {
+                        if matched_rules.contains(&rule_idx) {
+                            continue;
+                        }
+                        let matched = match maybe_trig {
+                            None => true,
+                            Some(trig_idx) => {
+                                let lower =
+                                    lower_cache.get_or_insert_with(|| combined.to_lowercase());
+                                lower.contains(&profile.rules[rule_idx].trigger_lowers[trig_idx])
+                            }
+                        };
+                        if matched {
+                            matched_rules.push(rule_idx);
+                            if matched_rules.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if matched_rules.len() >= 4 {
+                    break;
+                }
+            }
+            let mut best_rule_cat: Option<(f64, &str)> = None;
+            for rule_idx in matched_rules {
+                let rule = &profile.rules[rule_idx];
+                if best_rule_cat.is_none_or(|(bw, _)| rule.weight > bw) {
+                    best_rule_cat = Some((rule.weight, rule.canonical.as_str()));
+                }
+                ents.insert(rule.canonical_entity_hash);
+                let alias_base = rule.weight * profile.hyperparams.concept_alias_scale;
+                for &(ah, scale) in &rule.alias_features {
+                    let add_w = alias_base * scale;
+                    feat_map
+                        .entry(ah)
+                        .and_modify(|w| *w = (*w).max(add_w))
+                        .or_insert(add_w);
+                }
+            }
+            if category_hint.is_none()
+                && let Some((_, canon)) = best_rule_cat
+            {
+                category_hint = Some(canon.to_string());
+            }
+        }
+    }
+
+    let mut text_feats: Vec<(u64, f64)> = feat_map.into_iter().collect();
     text_feats.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     text_feats.truncate(max_text_features);
     let text_features: Vec<(u64, f32)> =
         text_feats.into_iter().map(|(h, w)| (h, w as f32)).collect();
-
-    let mut ents = BTreeSet::new();
-    for key in &item.entity_keys {
-        ents.insert(TAG_ENTITY ^ fnv1a_bytes(key.as_bytes()));
-    }
-    for key in &item.link_keys {
-        ents.insert(TAG_LINK ^ fnv1a_bytes(key.as_bytes()));
-    }
     let entity_hashes: Vec<u64> = ents.into_iter().collect();
 
-    let combined = format!("{head} {}", item.body);
-    let energy_milli = estimate_structural_energy(&combined);
+    let energy_milli = if let Some(v) = energy_override {
+        v.min(10_000)
+    } else {
+        let mut score = i32::from(estimate_structural_energy(&combined));
+        if !profile.emotion_markers.is_empty() {
+            let lower = combined.to_lowercase();
+            for (marker, delta) in &profile.emotion_markers {
+                if lower.contains(marker) {
+                    score += *delta;
+                }
+            }
+        }
+        score.clamp(0, 10_000) as u16
+    };
+
     let payload = NodePayload {
         title: item.title,
         body: item.body,
         prompt: item.prompt,
+        cross_links: Vec::new(),
     };
     let payload_bytes = serde_json::to_vec(&payload)?;
 
-    Ok(PreparedItem {
+    Ok(Some(PreparedItem {
         external_id: item.external_id,
         kind: item.kind,
         energy_milli,
@@ -680,257 +2237,359 @@ fn prepare_source_item(item: SourceItem, max_text_features: usize) -> io::Result
         text_features,
         payload_bytes,
         sequence_group: item.sequence_group,
-    })
+        category_hint,
+    }))
 }
 
 /// 複数の入力ファイル（`.jsqnl` / `LOOPEF01` / `loope-article-vectors-v1` / `loope-dialogues-v1`）を
-/// 言語非依存・低メモリでストリーミング読み込みし、`LOOPEB01` を生成する。
+/// ストリーミング読み込みし、次元数 `D` の `LOOPEB02` バイナリを生成する。
 pub fn compile_paths_to_binary(
     inputs: &[&Path],
     output_path: &Path,
     options: CompileOptions,
 ) -> io::Result<CompileReport> {
+    compile_paths_to_binary_with_profile(inputs, output_path, options, None)
+}
+
+/// 教師校正済み `CompilerProfile` を適用して複数入力を高速ストリーミングコンパイルする。
+pub fn compile_paths_to_binary_with_profile(
+    inputs: &[&Path],
+    output_path: &Path,
+    options: CompileOptions,
+    profile: Option<&CompilerProfile>,
+) -> io::Result<CompileReport> {
     check_loope_extension(output_path)?;
-    let mut stager = StreamStager::new(output_path, options)?;
+    let mut stager = StreamStager::new(output_path, options, profile)?;
     for &path in inputs {
         stage_source_auto(path, options.max_records_per_source, &mut stager)?;
     }
     stager.finish(output_path, options)
 }
 
-/// 中間アイテム列をコンパイルして `LOOPEB01` バイナリを書き出す。
+/// 中間アイテム列をコンパイルして次元数 `D` の `LOOPEB02` バイナリを書き出す。
 pub fn compile_items_to_binary(
     items: Vec<SourceItem>,
     output_path: &Path,
     options: CompileOptions,
 ) -> io::Result<CompileReport> {
+    compile_items_to_binary_with_profile(items, output_path, options, None)
+}
+
+/// 教師校正済み `CompilerProfile` を適用して中間アイテム列をコンパイルする。
+pub fn compile_items_to_binary_with_profile(
+    items: Vec<SourceItem>,
+    output_path: &Path,
+    options: CompileOptions,
+    profile: Option<&CompilerProfile>,
+) -> io::Result<CompileReport> {
     check_loope_extension(output_path)?;
-    let mut stager = StreamStager::new(output_path, options)?;
+    let mut stager = StreamStager::new(output_path, options, profile)?;
     let max_feats = stager.max_kept_features;
     for item in items {
         if options.skip_disambiguation && is_disambiguation_article(&item.title, "", &item.body) {
             stager.skipped_disambiguation += 1;
             continue;
         }
-        let prep = prepare_source_item(item, max_feats)?;
-        stager.push_prepared(prep)?;
+        if let Some(prep) =
+            prepare_source_item_with_profile(item, max_feats, None, &stager.profile)?
+        {
+            stager.push_prepared(prep)?;
+        } else {
+            stager.skipped_disambiguation += 1;
+        }
     }
     stager.finish(output_path, options)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compile_staged_to_binary(
-    staged: &[StagedNode],
-    feat_hashes: &[u64],
-    feat_weights: &[f32],
-    df_table: &[u32],
-    sequence_links: &[(u32, u32)],
+    staged: Vec<StagedNode>,
+    feat_hashes: Vec<u64>,
+    feat_weights_q: Vec<u16>,
+    df_table: Vec<u32>,
+    sequence_links: Vec<(u32, u32)>,
+    seed_categories: Vec<u32>,
+    seed_cat_names: Vec<String>,
     payload_path: &Path,
     payload_bytes: u64,
     skipped_disambiguation: usize,
     out_path: &Path,
     options: CompileOptions,
+    hyperparams: CompileHyperparams,
 ) -> io::Result<CompileReport> {
     let n = staged.len();
+    let dim = options.dimensions;
     let doc_count_f = n as f64;
-    let max_text_df = ((doc_count_f) * 0.20).ceil().max(4.0) as u32;
+    let max_text_df = ((doc_count_f) * hyperparams.max_text_df_ratio.clamp(0.05, 0.50))
+        .ceil()
+        .max(4.0) as u32;
     let max_postings = options.max_postings_per_feature.clamp(2, u16::MAX as usize);
     let max_edges = options.max_edges_per_node.clamp(1, u8::MAX as usize);
     let threads = thread::available_parallelism()
-        .map(|p| p.get().clamp(1, 12))
+        .map(|p| p.get().clamp(1, 8))
         .unwrap_or(4);
 
-    eprintln!("[loope-compile] Pass 2/5: building sorted feature index for {n} nodes...");
+    eprintln!(
+        "[loope-compile] Pass 2/5: building sorted feature index for {n} nodes ({dim}D f32, 16-way partitioned)..."
+    );
 
-    // 1. 全特徴の (hash, inv_weight, node_id) をフラット配列で構築しソート（16バイト/件のまま見出し一致優先！）
-    let mut pairs: Vec<(u64, u16, u32)> = Vec::with_capacity(feat_hashes.len());
-    for (idx, node) in staged.iter().enumerate() {
-        let id = idx as u32;
-        let start = node.feat_start as usize;
-        let ent_end = start + usize::from(node.entity_len);
-        let all_end = start + usize::from(node.feat_len);
-
-        for pos in start..ent_end {
-            let h = feat_hashes[pos];
-            let inv_w = quantize_inv_weight(feat_weights[pos]);
-            pairs.push((h, inv_w, id));
-        }
-        for pos in ent_end..all_end {
-            let h = feat_hashes[pos];
-            let df = df_table[(h as usize) & DF_TABLE_MASK];
-            if n > 20 && df > max_text_df {
-                continue;
-            }
-            let inv_w = quantize_inv_weight(feat_weights[pos]);
-            pairs.push((h, inv_w, id));
-        }
-    }
-    pairs.sort_unstable();
-
-    // 2. ソート済みトリプルから IndexBucket + postings を一括構築（重み上位・見出し一致を優先保持）
+    // 1. feature_hash 上位4ビットで16分割しながらソート＆バケット構築（pairs のメモリを 1/16 に抑制）
     let mut buckets: Vec<IndexBucket> = Vec::new();
     let mut postings: Vec<u32> = Vec::new();
-    let mut i = 0;
-    while i < pairs.len() {
-        let h = pairs[i].0;
-        let group_start = i;
-        while i < pairs.len() && pairs[i].0 == h {
-            i += 1;
-        }
-        let group_len = i - group_start;
-        let is_entity = (h & 0xFFFF_FFFF_0000_0000) == (TAG_ENTITY & 0xFFFF_FFFF_0000_0000)
-            || (h & 0xFFFF_FFFF_0000_0000) == (TAG_LINK & 0xFFFF_FFFF_0000_0000);
-        if !is_entity && n > 20 && (group_len as u32) > max_text_df {
-            continue;
-        }
-        let start = postings.len() as u32;
-        let mut taken = 0_usize;
-        for &(_, _, nid) in &pairs[group_start..i] {
-            if taken >= max_postings {
-                break;
+    let mut pairs: Vec<(u64, u16, u32)> = Vec::with_capacity((feat_hashes.len() / 16).max(1024));
+
+    for part in 0..16_u64 {
+        pairs.clear();
+        for (idx, node) in staged.iter().enumerate() {
+            let id = idx as u32;
+            let start = node.feat_start as usize;
+            let ent_end = start + usize::from(node.entity_len);
+            let all_end = start + usize::from(node.feat_len);
+
+            for pos in start..ent_end {
+                let h = feat_hashes[pos];
+                if (h >> 60) != part {
+                    continue;
+                }
+                let inv_w = u16::MAX.saturating_sub(feat_weights_q[pos]);
+                pairs.push((h, inv_w, id));
             }
-            if !postings[start as usize..].contains(&nid) {
-                postings.push(nid);
-                taken += 1;
+            for pos in ent_end..all_end {
+                let h = feat_hashes[pos];
+                if (h >> 60) != part {
+                    continue;
+                }
+                let df = df_table[(h as usize) & DF_TABLE_MASK];
+                if n > 20 && df > max_text_df {
+                    continue;
+                }
+                let inv_w = u16::MAX.saturating_sub(feat_weights_q[pos]);
+                pairs.push((h, inv_w, id));
             }
         }
-        buckets.push(IndexBucket {
-            feature_hash: h,
-            df: group_len as u32,
-            start,
-            len: taken as u16,
-        });
+        pairs.sort_unstable();
+
+        let mut i = 0;
+        while i < pairs.len() {
+            let h = pairs[i].0;
+            let group_start = i;
+            while i < pairs.len() && pairs[i].0 == h {
+                i += 1;
+            }
+            let group_len = i - group_start;
+            let is_entity = matches!(h & TAG_MASK, TAG_ENTITY | TAG_LINK);
+            if !is_entity && n > 20 && (group_len as u32) > max_text_df {
+                continue;
+            }
+            let start = postings.len() as u32;
+            let mut taken = 0_usize;
+            for &(_, _, nid) in &pairs[group_start..i] {
+                if taken >= max_postings {
+                    break;
+                }
+                if !postings[start as usize..].contains(&nid) {
+                    postings.push(nid);
+                    taken += 1;
+                }
+            }
+            buckets.push(IndexBucket {
+                feature_hash: h,
+                df: group_len as u32,
+                start,
+                len: taken as u16,
+                cf: 1,
+            });
+        }
     }
     drop(pairs);
+    buckets.shrink_to_fit();
+    postings.shrink_to_fit();
 
-    // シーケンス隣接リンクのルックアップ表
     let mut seq_adj: HashMap<u32, Vec<u32>> = HashMap::new();
-    for &(a, b) in sequence_links {
+    for &(a, b) in &sequence_links {
         seq_adj.entry(a).or_default().push(b);
         seq_adj.entry(b).or_default().push(a);
     }
+    drop(sequence_links);
 
     eprintln!(
-        "[loope-compile] Pass 3/5: constructing relation graph ({} index buckets, {threads} threads)...",
+        "[loope-compile] Pass 3/5: constructing flat CSR relation graph ({} index buckets, {threads} threads)...",
         buckets.len()
     );
 
-    // 3. ノード単位で並列に関連エッジを構築し、その場で上位 max_edges 本に剪定（O(N) 省メモリ）
-    let chunk_size = n.div_ceil(threads).max(1);
-    let mut pruned_adj: Vec<Vec<(u32, u16, EdgeKind)>> = Vec::with_capacity(n);
+    // 2. 個別 Vec 確保をゼロにしたフラット CSR 関連グラフをバッチ並列構築
+    let mut adj_starts: Vec<u32> = Vec::with_capacity(n);
+    let mut adj_lens: Vec<u8> = Vec::with_capacity(n);
+    let mut adj_edges: Vec<BinaryEdge> = Vec::with_capacity(n.saturating_mul(max_edges.min(8)));
+    const EDGE_BATCH: usize = 262_144;
 
-    thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk_idx in 0..threads {
-            let start_u = chunk_idx * chunk_size;
-            if start_u >= n {
-                break;
-            }
-            let end_u = (start_u + chunk_size).min(n);
+    let mut batch_start = 0_usize;
+    while batch_start < n {
+        let batch_end = (batch_start + EDGE_BATCH).min(n);
+        let sub_chunk = (batch_end - batch_start).div_ceil(threads).max(1);
+        let mut chunk_results: Vec<(Vec<u8>, Vec<BinaryEdge>)> = Vec::with_capacity(threads);
+
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
             let buckets_ref = &buckets;
             let postings_ref = &postings;
             let seq_ref = &seq_adj;
+            let staged_ref = &staged;
+            let hashes_ref = &feat_hashes;
 
-            handles.push(scope.spawn(move || {
-                let mut local_out = Vec::with_capacity(end_u - start_u);
-                let mut scores: HashMap<u32, (f32, EdgeKind)> = HashMap::with_capacity(64);
+            for t in 0..threads {
+                let start_u = batch_start + t * sub_chunk;
+                if start_u >= batch_end {
+                    break;
+                }
+                let end_u = (start_u + sub_chunk).min(batch_end);
 
-                for (u, node) in staged[start_u..end_u].iter().enumerate() {
-                    let u_id = (start_u + u) as u32;
-                    scores.clear();
+                handles.push(scope.spawn(move || {
+                    let count = end_u - start_u;
+                    let mut local_lens = Vec::with_capacity(count);
+                    let mut local_edges = Vec::with_capacity(count * max_edges.min(8));
+                    let mut scores: HashMap<u32, (f32, EdgeKind)> = HashMap::with_capacity(64);
+                    let mut list: Vec<(u32, f32, EdgeKind)> = Vec::with_capacity(64);
 
-                    if let Some(seq_nbrs) = seq_ref.get(&u_id) {
-                        for &v in seq_nbrs {
-                            if v != u_id {
-                                let entry =
-                                    scores.entry(v).or_insert((0.0, EdgeKind::DialogueSequence));
-                                entry.0 += 5.0;
-                                entry.1 = EdgeKind::DialogueSequence;
+                    for (u, node) in staged_ref[start_u..end_u].iter().enumerate() {
+                        let u_id = (start_u + u) as u32;
+                        scores.clear();
+
+                        if let Some(seq_nbrs) = seq_ref.get(&u_id) {
+                            let seq_w = hyperparams.dialogue_seq_weight as f32;
+                            for &v in seq_nbrs {
+                                if v != u_id {
+                                    let entry = scores
+                                        .entry(v)
+                                        .or_insert((0.0, EdgeKind::DialogueSequence));
+                                    entry.0 += seq_w;
+                                    entry.1 = EdgeKind::DialogueSequence;
+                                }
                             }
                         }
-                    }
 
-                    let f_start = node.feat_start as usize;
-                    let f_ent_end = f_start + usize::from(node.entity_len);
-                    let f_end = f_start + usize::from(node.feat_len);
+                        let f_start = node.feat_start as usize;
+                        let f_ent_end = f_start + usize::from(node.entity_len);
+                        let f_end = f_start + usize::from(node.feat_len);
 
-                    for (pos, &h) in feat_hashes[f_start..f_end].iter().enumerate() {
-                        let Ok(b_idx) = buckets_ref.binary_search_by_key(&h, |b| b.feature_hash)
-                        else {
-                            continue;
-                        };
-                        let bucket = buckets_ref[b_idx];
-                        if bucket.len < 2 {
-                            continue;
-                        }
-                        let is_entity = (f_start + pos) < f_ent_end;
-                        let p_start = bucket.start as usize;
-                        let p_end = p_start + usize::from(bucket.len);
-                        let edge_w = if is_entity {
-                            4.0 / (f32::from(bucket.len)).sqrt()
-                        } else {
-                            let idf =
-                                ((doc_count_f + 1.0) / (f64::from(bucket.df) + 1.0)).ln() as f32;
-                            idf / (f32::from(bucket.len)).sqrt()
-                        };
-                        let kind = if is_entity {
-                            EdgeKind::EntityLink
-                        } else {
-                            EdgeKind::FeatureProximity
-                        };
-                        for &v in &postings_ref[p_start..p_end] {
-                            if v == u_id {
+                        for (pos, &h) in hashes_ref[f_start..f_end].iter().enumerate() {
+                            let Ok(b_idx) =
+                                buckets_ref.binary_search_by_key(&h, |b| b.feature_hash)
+                            else {
+                                continue;
+                            };
+                            let bucket = buckets_ref[b_idx];
+                            if bucket.len < 2 {
                                 continue;
                             }
-                            let entry = scores.entry(v).or_insert((0.0, kind));
-                            entry.0 += edge_w;
-                            if (kind as u8) < (entry.1 as u8) {
-                                entry.1 = kind;
+                            let is_entity = (f_start + pos) < f_ent_end;
+                            let p_start = bucket.start as usize;
+                            let p_end = p_start + usize::from(bucket.len);
+                            let edge_w = if is_entity {
+                                (hyperparams.entity_edge_weight as f32)
+                                    / (f32::from(bucket.len)).sqrt()
+                            } else {
+                                let idf = ((doc_count_f + 1.0) / (f64::from(bucket.df) + 1.0)).ln()
+                                    as f32;
+                                idf / (f32::from(bucket.len)).sqrt()
+                            };
+                            let kind = if is_entity {
+                                EdgeKind::EntityLink
+                            } else {
+                                EdgeKind::FeatureProximity
+                            };
+                            for &v in &postings_ref[p_start..p_end] {
+                                if v == u_id {
+                                    continue;
+                                }
+                                let entry = scores.entry(v).or_insert((0.0, kind));
+                                entry.0 += edge_w;
+                                if (kind as u8) < (entry.1 as u8) {
+                                    entry.1 = kind;
+                                }
                             }
                         }
-                    }
 
-                    let mut list: Vec<(u32, f32, EdgeKind)> = scores
-                        .iter()
-                        .map(|(&target, &(w, k))| (target, w, k))
-                        .collect();
-                    list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    list.truncate(max_edges);
-                    let max_w = list.first().map_or(1.0, |x| x.1.max(1e-6));
-                    let normalized: Vec<(u32, u16, EdgeKind)> = list
-                        .into_iter()
-                        .map(|(target, w, kind)| {
+                        list.clear();
+                        list.extend(scores.iter().map(|(&target, &(w, k))| (target, w, k)));
+                        list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        list.truncate(max_edges);
+                        let max_w = list.first().map_or(1.0, |x| x.1.max(1e-6));
+                        local_lens.push(list.len() as u8);
+                        for &(target, w, kind) in &list {
                             let scaled = ((w / max_w).clamp(0.0, 1.0) * 65_535.0).round() as u16;
-                            (target, scaled.max(1), kind)
-                        })
-                        .collect();
-                    local_out.push(normalized);
-                }
-                local_out
-            }));
-        }
+                            local_edges.push(BinaryEdge {
+                                target,
+                                weight: scaled.max(1),
+                                kind,
+                            });
+                        }
+                    }
+                    (local_lens, local_edges)
+                }));
+            }
 
-        for handle in handles {
-            pruned_adj.extend(handle.join().expect("edge worker thread panicked"));
+            for handle in handles {
+                chunk_results.push(handle.join().expect("edge worker thread panicked"));
+            }
+        });
+
+        for (local_lens, local_edges) in chunk_results {
+            let mut cursor = 0_usize;
+            for len in local_lens {
+                let edge_start = adj_edges.len() as u32;
+                let len_usize = usize::from(len);
+                adj_starts.push(edge_start);
+                adj_lens.push(len);
+                adj_edges.extend_from_slice(&local_edges[cursor..cursor + len_usize]);
+                cursor += len_usize;
+            }
         }
-    });
+        batch_start = batch_end;
+    }
     drop(seq_adj);
+    adj_edges.shrink_to_fit();
 
-    eprintln!("[loope-compile] Pass 4/5: category aggregation & locality ordering...");
+    let adj_slice = |u: usize| -> &[BinaryEdge] {
+        let s = adj_starts[u] as usize;
+        let e = s + usize::from(adj_lens[u]);
+        &adj_edges[s..e]
+    };
 
-    // 4. 非同期決定的ラベル伝播によるカテゴリ集約
-    let mut labels: Vec<u32> = (0..n as u32).collect();
+    eprintln!(
+        "[loope-compile] Pass 4/5: 2-level category partitioning & contiguous locality ordering..."
+    );
+
+    // 3. 明示カテゴリ（SQL/.jsqnl/プロファイル）を種にした決定的ラベル伝播
+    const SEED_BIT: u32 = 0x8000_0000;
+    let mut labels: Vec<u32> = (0..n)
+        .map(|u| {
+            let s = seed_categories.get(u).copied().unwrap_or(0);
+            if s > 0 { SEED_BIT | s } else { u as u32 }
+        })
+        .collect();
     let mut label_scores: HashMap<u32, u64> = HashMap::with_capacity(32);
     for _ in 0..4 {
         let mut changed = false;
         for u in 0..n {
-            if pruned_adj[u].is_empty() {
+            // 明示カテゴリ種（SQL/.jsqnl/プロファイル）を持つノードは固定し、他カテゴリによる侵食を防ぐ
+            if seed_categories.get(u).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let nbrs = adj_slice(u);
+            if nbrs.is_empty() {
                 continue;
             }
             label_scores.clear();
             *label_scores.entry(labels[u]).or_default() += 16_384;
-            for &(v, w, _) in &pruned_adj[u] {
-                *label_scores.entry(labels[v as usize]).or_default() += u64::from(w);
+            for edge in nbrs {
+                let nbr_label = labels[edge.target as usize];
+                let bonus = if (nbr_label & SEED_BIT) != 0 {
+                    u64::from(edge.weight) * 2
+                } else {
+                    u64::from(edge.weight)
+                };
+                *label_scores.entry(nbr_label).or_default() += bonus;
             }
             if let Some((&best_label, _)) = label_scores
                 .iter()
@@ -945,32 +2604,115 @@ fn compile_staged_to_binary(
             break;
         }
     }
+    drop(seed_categories);
 
-    let mut cat_remap = HashMap::<u32, u32>::new();
-    let mut categories = vec![0_u32; n];
-    for (u, &raw_label) in labels.iter().enumerate() {
-        let next_id = cat_remap.len() as u32;
-        let mapped = *cat_remap.entry(raw_label).or_insert(next_id);
-        categories[u] = mapped;
+    // 2階層カテゴリ（大分類/小分類）でソートし、同一大分類配下の小分類も物理近接させる
+    let mut unique_raw_labels: Vec<u32> = Vec::new();
+    {
+        let mut seen = HashSet::<u32>::new();
+        for &l in &labels {
+            if seen.insert(l) {
+                unique_raw_labels.push(l);
+            }
+        }
+    }
+    let mut label_meta: Vec<(u32, String, String)> = Vec::with_capacity(unique_raw_labels.len());
+    let mut auto_seq = 0_u32;
+    for raw in unique_raw_labels {
+        if (raw & SEED_BIT) != 0 {
+            let idx = (raw & !SEED_BIT).saturating_sub(1) as usize;
+            let full = seed_cat_names
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("cat/{idx}"));
+            let major = full.split('/').next().unwrap_or(&full).trim().to_string();
+            label_meta.push((raw, major, full));
+        } else {
+            let full = format!("auto/{auto_seq}");
+            auto_seq += 1;
+            label_meta.push((raw, "auto".to_string(), full));
+        }
+    }
+    drop(seed_cat_names);
+    label_meta.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut major_remap: HashMap<String, u32> = HashMap::new();
+    let mut cat_remap: HashMap<u32, u32> = HashMap::with_capacity(label_meta.len());
+    let mut cat_major_ids: Vec<u32> = Vec::with_capacity(label_meta.len());
+    let mut cat_name_spans: Vec<(u64, u32)> = Vec::with_capacity(label_meta.len());
+    let mut cat_names_pool: Vec<u8> = Vec::new();
+
+    for (cat_idx, (raw, major, full)) in label_meta.into_iter().enumerate() {
+        let next_major = major_remap.len() as u32;
+        let major_id = *major_remap.entry(major).or_insert(next_major);
+        cat_remap.insert(raw, cat_idx as u32);
+        cat_major_ids.push(major_id);
+        let name_offset = cat_names_pool.len() as u64;
+        let bytes = full.as_bytes();
+        cat_names_pool.extend_from_slice(bytes);
+        cat_name_spans.push((name_offset, bytes.len() as u32));
     }
     let category_count = cat_remap.len();
+    let major_count = major_remap.len();
+    drop(major_remap);
+
+    let mut categories = vec![0_u32; n];
+    for (u, &raw_label) in labels.iter().enumerate() {
+        categories[u] = cat_remap[&raw_label];
+    }
     drop(cat_remap);
     drop(labels);
 
-    // 5. Locality Ordering（関連が近いノード同士が物理的に隣接するよう貪欲近傍辿りで並べ替え）
-    let mut cat_members: Vec<Vec<u32>> = vec![Vec::new(); category_count];
-    for (u, &cat) in categories.iter().enumerate() {
-        cat_members[cat as usize].push(u as u32);
+    // 4. 厳密カテゴリ連続 Locality Ordering（各カテゴリが [node_start, node_end) に厳密一致）
+    let mut cat_counts = vec![0_u32; category_count];
+    for &cat in &categories {
+        cat_counts[cat as usize] += 1;
     }
+    let mut cat_offsets = Vec::with_capacity(category_count + 1);
+    let mut acc_off = 0_u32;
+    for &c in &cat_counts {
+        cat_offsets.push(acc_off);
+        acc_off += c;
+    }
+    cat_offsets.push(acc_off);
+    drop(cat_counts);
+
+    let mut cat_write_pos = cat_offsets[..category_count].to_vec();
+    let mut cat_nodes = vec![0_u32; n];
+    for (u, &cat) in categories.iter().enumerate() {
+        let pos = cat_write_pos[cat as usize] as usize;
+        cat_nodes[pos] = u as u32;
+        cat_write_pos[cat as usize] += 1;
+    }
+    drop(cat_write_pos);
+
     let mut visited = vec![false; n];
     let mut order = Vec::with_capacity(n);
+    let mut binary_categories: Vec<BinaryCategory> = Vec::with_capacity(category_count);
 
-    for members in &mut cat_members {
-        members.sort_by(|&a, &b| {
-            let deg_a: u64 = pruned_adj[a as usize].iter().map(|e| u64::from(e.1)).sum();
-            let deg_b: u64 = pruned_adj[b as usize].iter().map(|e| u64::from(e.1)).sum();
-            deg_b.cmp(&deg_a).then_with(|| a.cmp(&b))
-        });
+    for cat in 0..category_count {
+        let node_start = order.len() as u32;
+        let s = cat_offsets[cat] as usize;
+        let e = cat_offsets[cat + 1] as usize;
+        let members = &mut cat_nodes[s..e];
+        if members.len() > 1 {
+            members.sort_by(|&a, &b| {
+                let deg_a: u64 = adj_slice(a as usize)
+                    .iter()
+                    .map(|ed| u64::from(ed.weight))
+                    .sum();
+                let deg_b: u64 = adj_slice(b as usize)
+                    .iter()
+                    .map(|ed| u64::from(ed.weight))
+                    .sum();
+                deg_b.cmp(&deg_a).then_with(|| a.cmp(&b))
+            });
+        }
+        let cat_u32 = cat as u32;
         for &seed in members.iter() {
             if visited[seed as usize] {
                 continue;
@@ -979,18 +2721,34 @@ fn compile_staged_to_binary(
             loop {
                 visited[current] = true;
                 order.push(current as u32);
-                let next = pruned_adj[current]
+                // 同一カテゴリパーティション内の未訪問エッジのみ辿り、連続範囲を厳密に保つ
+                let next = adj_slice(current)
                     .iter()
-                    .find(|&&(target, _, _)| !visited[target as usize])
-                    .map(|&(target, _, _)| target as usize);
+                    .find(|ed| {
+                        !visited[ed.target as usize] && categories[ed.target as usize] == cat_u32
+                    })
+                    .map(|ed| ed.target as usize);
                 match next {
                     Some(n_idx) => current = n_idx,
                     None => break,
                 }
             }
         }
+        let node_end = order.len() as u32;
+        let (name_offset, name_len) = cat_name_spans[cat];
+        binary_categories.push(BinaryCategory {
+            category_id: cat_u32,
+            major_id: cat_major_ids[cat],
+            node_start,
+            node_end,
+            name_offset,
+            name_len,
+        });
     }
-    drop(cat_members);
+    drop(cat_offsets);
+    drop(cat_nodes);
+    drop(cat_major_ids);
+    drop(cat_name_spans);
     drop(visited);
 
     let mut old_to_new = vec![0_u32; n];
@@ -999,249 +2757,617 @@ fn compile_staged_to_binary(
     }
 
     eprintln!(
-        "[loope-compile] Pass 5/5: computing 256-bit binary signatures & writing LOOPEB01..."
+        "[loope-compile] Pass 5/5: streaming {dim}D f32 vectors & {category_count} category centroids (LOOPEB03)..."
     );
 
-    // 6. 256-bit 抽象化バイナリ署名を並列計算（近傍平滑化込み）
-    let mut signatures: Vec<[u64; 4]> = Vec::with_capacity(n);
-    thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk_idx in 0..threads {
-            let start_pos = chunk_idx * chunk_size;
-            if start_pos >= n {
-                break;
-            }
-            let end_pos = (start_pos + chunk_size).min(n);
-            let order_slice = &order[start_pos..end_pos];
-            let adj_ref = &pruned_adj;
+    // 5. D次元 f32 ノードベクトル＆カテゴリ重心ベクトルをチャンク並列で逐次書き出し（ゼロRAM増加）
+    let temp_vec_path = make_temp_path(out_path, "vectors");
+    let temp_cat_vec_path = make_temp_path(out_path, "catvectors");
+    let vec_res = (|| -> io::Result<()> {
+        let mut vec_writer = BufWriter::with_capacity(1024 * 1024, File::create(&temp_vec_path)?);
+        let mut cat_vec_writer =
+            BufWriter::with_capacity(256 * 1024, File::create(&temp_cat_vec_path)?);
+        let mut cur_cat_idx = 0_usize;
+        let mut cur_node_pos = 0_u32;
+        let mut cat_acc = vec![0.0_f64; dim];
+        const STREAM_BATCH: usize = 16_384;
 
-            handles.push(scope.spawn(move || {
-                let mut local_sigs = Vec::with_capacity(order_slice.len());
-                let mut sig_map: HashMap<u64, f64> = HashMap::with_capacity(64);
-                let mut sig_buf: Vec<(u64, f64)> = Vec::with_capacity(64);
+        for batch in order.chunks(STREAM_BATCH) {
+            let sub_chunk = batch.len().div_ceil(threads).max(1);
+            let mut batch_vecs: Vec<Vec<Vec<f32>>> = Vec::with_capacity(threads);
 
-                for &old_u in order_slice {
-                    sig_map.clear();
-                    let u = old_u as usize;
-                    let node = staged[u];
-                    let f_start = node.feat_start as usize;
-                    let f_ent_end = f_start + usize::from(node.entity_len);
-                    let f_end = f_start + usize::from(node.feat_len);
+            thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let staged_ref = &staged;
+                let hashes_ref = &feat_hashes;
+                let weights_ref = &feat_weights_q;
+                let df_ref = &df_table;
+                let adj_starts_ref = &adj_starts;
+                let adj_lens_ref = &adj_lens;
+                let adj_edges_ref = &adj_edges;
 
-                    for pos in f_start..f_end {
-                        let h = feat_hashes[pos];
-                        let df = df_table[(h as usize) & DF_TABLE_MASK];
-                        if pos >= f_ent_end && n > 20 && df > max_text_df {
-                            continue;
+                for sub in batch.chunks(sub_chunk) {
+                    handles.push(scope.spawn(move || {
+                        let mut out_vecs = Vec::with_capacity(sub.len());
+                        let mut sig_map: HashMap<u64, f64> = HashMap::with_capacity(64);
+                        let mut sig_buf: Vec<(u64, f64)> = Vec::with_capacity(64);
+
+                        for &old_u in sub {
+                            sig_map.clear();
+                            let u = old_u as usize;
+                            let node = staged_ref[u];
+                            let f_start = node.feat_start as usize;
+                            let f_ent_end = f_start + usize::from(node.entity_len);
+                            let f_end = f_start + usize::from(node.feat_len);
+
+                            for pos in f_start..f_end {
+                                let h = hashes_ref[pos];
+                                let df = df_ref[(h as usize) & DF_TABLE_MASK];
+                                if pos >= f_ent_end && n > 20 && df > max_text_df {
+                                    continue;
+                                }
+                                let idf =
+                                    ((doc_count_f + 1.0) / (f64::from(df) + 1.0)).ln().max(0.2);
+                                *sig_map.entry(h).or_default() +=
+                                    unpack_weight_u16(weights_ref[pos]) * idf;
+                            }
+
+                            let e_start = adj_starts_ref[u] as usize;
+                            let e_end = e_start + usize::from(adj_lens_ref[u]);
+                            let smooth = hyperparams.neighbor_smooth_scale;
+                            if smooth > 0.0 {
+                                for edge in adj_edges_ref[e_start..e_end].iter().take(4) {
+                                    let scale = smooth * (f64::from(edge.weight) / 65_535.0);
+                                    let nbr = staged_ref[edge.target as usize];
+                                    let ns = nbr.feat_start as usize;
+                                    let ne = (ns + usize::from(nbr.feat_len)).min(ns + 8);
+                                    for pos in ns..ne {
+                                        let h = hashes_ref[pos];
+                                        let df = df_ref[(h as usize) & DF_TABLE_MASK];
+                                        let idf = ((doc_count_f + 1.0) / (f64::from(df) + 1.0))
+                                            .ln()
+                                            .max(0.2);
+                                        *sig_map.entry(h).or_default() +=
+                                            unpack_weight_u16(weights_ref[pos]) * idf * scale;
+                                    }
+                                }
+                            }
+
+                            sig_buf.clear();
+                            sig_buf.extend(sig_map.iter().map(|(&h, &w)| (h, w)));
+                            out_vecs.push(compute_f32_vector(&sig_buf, dim));
                         }
-                        let idf = ((doc_count_f + 1.0) / (f64::from(df) + 1.0)).ln().max(0.2);
-                        *sig_map.entry(h).or_default() += f64::from(feat_weights[pos]) * idf;
-                    }
-
-                    for &(nbr_old, edge_w, _) in adj_ref[u].iter().take(4) {
-                        let scale = 0.25 * (f64::from(edge_w) / 65_535.0);
-                        let nbr = staged[nbr_old as usize];
-                        let ns = nbr.feat_start as usize;
-                        let ne = (ns + usize::from(nbr.feat_len)).min(ns + 8);
-                        for pos in ns..ne {
-                            let h = feat_hashes[pos];
-                            let df = df_table[(h as usize) & DF_TABLE_MASK];
-                            let idf = ((doc_count_f + 1.0) / (f64::from(df) + 1.0)).ln().max(0.2);
-                            *sig_map.entry(h).or_default() +=
-                                f64::from(feat_weights[pos]) * idf * scale;
-                        }
-                    }
-
-                    sig_buf.clear();
-                    sig_buf.extend(sig_map.iter().map(|(&h, &w)| (h, w)));
-                    local_sigs.push(compute_simhash(&sig_buf));
+                        out_vecs
+                    }));
                 }
-                local_sigs
-            }));
-        }
-        for handle in handles {
-            signatures.extend(handle.join().expect("simhash worker thread panicked"));
-        }
-    });
+                for handle in handles {
+                    batch_vecs.push(handle.join().expect("vector worker thread panicked"));
+                }
+            });
 
-    // 7. 固定長ノード配列・エッジ配列を構築（ペイロードはオフセット参照のみで一括ストリームコピー！）
+            for sub_vecs in batch_vecs {
+                for vec in sub_vecs {
+                    for (d, &val) in vec.iter().enumerate() {
+                        vec_writer.write_all(&val.to_le_bytes())?;
+                        cat_acc[d] += f64::from(val);
+                    }
+                    cur_node_pos += 1;
+                    while cur_cat_idx < binary_categories.len()
+                        && cur_node_pos >= binary_categories[cur_cat_idx].node_end
+                    {
+                        let mut cvec: Vec<f32> = cat_acc.iter().map(|&v| v as f32).collect();
+                        normalize_f32(&mut cvec);
+                        for val in cvec {
+                            cat_vec_writer.write_all(&val.to_le_bytes())?;
+                        }
+                        cat_acc.fill(0.0);
+                        cur_cat_idx += 1;
+                    }
+                }
+            }
+        }
+        while cur_cat_idx < binary_categories.len() {
+            let mut cvec: Vec<f32> = cat_acc.iter().map(|&v| v as f32).collect();
+            normalize_f32(&mut cvec);
+            for val in cvec {
+                cat_vec_writer.write_all(&val.to_le_bytes())?;
+            }
+            cat_acc.fill(0.0);
+            cur_cat_idx += 1;
+        }
+        vec_writer.flush()?;
+        cat_vec_writer.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = vec_res {
+        let _ = fs::remove_file(&temp_vec_path);
+        let _ = fs::remove_file(&temp_cat_vec_path);
+        return Err(err);
+    }
+
+    // ベクトル書き出し完了と同時に巨大な特徴配列を即解放
+    drop(feat_hashes);
+    drop(feat_weights_q);
+    drop(df_table);
+
+    // 6. 固定長ノード配列・近接順序エッジ配列を構築
     let mut nodes = Vec::with_capacity(n);
-    let mut flat_edges = Vec::new();
-    for (new_idx, &old_u) in order.iter().enumerate() {
+    let mut flat_edges = Vec::with_capacity(adj_edges.len());
+    for &old_u in &order {
         let u = old_u as usize;
         let st = staged[u];
+        let e_start = adj_starts[u] as usize;
+        let e_len = usize::from(adj_lens[u]);
         let edge_start = flat_edges.len() as u32;
-        for &(nbr_old, weight, kind) in &pruned_adj[u] {
+        for edge in &adj_edges[e_start..e_start + e_len] {
             flat_edges.push(BinaryEdge {
-                target: old_to_new[nbr_old as usize],
-                weight,
-                kind,
+                target: old_to_new[edge.target as usize],
+                weight: edge.weight,
+                kind: edge.kind,
             });
         }
-        let edge_len = pruned_adj[u].len().min(u8::MAX as usize) as u8;
         nodes.push(BinaryNode {
             external_id: st.external_id,
             category: categories[u],
             kind: st.kind,
-            edge_len,
+            edge_len: e_len.min(u8::MAX as usize) as u8,
             energy_milli: st.energy_milli,
-            signature: signatures[new_idx],
             edge_start,
             payload_len: st.payload_len,
             payload_offset: st.payload_offset,
         });
     }
-    drop(pruned_adj);
-    drop(signatures);
+    drop(staged);
+    drop(adj_starts);
+    drop(adj_lens);
+    drop(adj_edges);
+    drop(categories);
+    drop(order);
 
-    // 8. ポスティングを新 NodeId（近接順序）へインプレース変換
+    // 7. ポスティングを新 NodeId（カテゴリ昇順）へ変換し、各バケットのカテゴリ頻度 cf（ICF用）を O(len) 算出
     for posting in &mut postings {
         *posting = old_to_new[*posting as usize];
     }
-    for bucket in &buckets {
+    drop(old_to_new);
+    for bucket in &mut buckets {
         let s = bucket.start as usize;
         let e = s + usize::from(bucket.len);
         postings[s..e].sort_unstable();
+        let mut distinct_cats = 0_u32;
+        let mut prev_cat = u32::MAX;
+        for &nid in &postings[s..e] {
+            let c = nodes[nid as usize].category;
+            if c != prev_cat {
+                distinct_cats += 1;
+                prev_cat = c;
+            }
+        }
+        let sample_len = (e - s) as u64;
+        let cf_est = if sample_len > 0 && u64::from(bucket.df) > sample_len {
+            ((u64::from(distinct_cats) * u64::from(bucket.df)) / sample_len)
+                .clamp(u64::from(distinct_cats), category_count.max(1) as u64)
+        } else {
+            u64::from(distinct_cats.max(1))
+        };
+        bucket.cf = cf_est.clamp(1, u64::from(u16::MAX)) as u16;
     }
 
-    write_loopeb01_with_payload_file(
+    let write_res = write_loopeb03_files(
         out_path,
+        dim,
         &nodes,
+        &temp_vec_path,
         &flat_edges,
         &buckets,
         &postings,
         payload_path,
-    )?;
+        &binary_categories,
+        major_count,
+        &temp_cat_vec_path,
+        &cat_names_pool,
+    );
+    let _ = fs::remove_file(&temp_vec_path);
+    let _ = fs::remove_file(&temp_cat_vec_path);
+    write_res?;
 
     Ok(CompileReport {
-        format: "LOOPEB01".to_string(),
+        format: "LOOPEB03".to_string(),
+        dimensions: dim,
         nodes: nodes.len(),
         skipped_disambiguation,
         edges: flat_edges.len(),
         categories: category_count,
+        major_categories: major_count,
         index_buckets: buckets.len(),
         payload_bytes,
     })
 }
 
-fn quantize_inv_weight(weight: f32) -> u16 {
+fn pack_weight_u16(weight: f32) -> u16 {
     let clamped = if weight.is_finite() {
         weight.clamp(0.0, 20.0)
     } else {
         0.0
     };
-    let q = ((clamped / 20.0) * f32::from(u16::MAX)).round() as u16;
-    u16::MAX.saturating_sub(q)
+    ((clamped / 20.0) * f32::from(u16::MAX)).round() as u16
 }
 
-/// 256-bit 抽象化バイナリ署名同士のハミング類似度（0.0..=1.0、4回の XOR + POPCNT）。
-pub fn hamming_similarity(a: &[u64; 4], b: &[u64; 4]) -> f32 {
-    let diff: u32 = a
-        .iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x ^ y).count_ones())
-        .sum();
-    1.0 - (diff as f32 / 256.0)
+fn unpack_weight_u16(packed: u16) -> f64 {
+    (f64::from(packed) / f64::from(u16::MAX)) * 20.0
+}
+
+/// 重み付き特徴群から非量子化の `D` 次元 L2 正規化 `f32` ベクトルを算出する。
+pub fn compute_f32_vector(weighted_features: &[(u64, f64)], dimensions: usize) -> Vec<f32> {
+    if dimensions == 0 {
+        return Vec::new();
+    }
+    let mut acc = vec![0.0_f64; dimensions];
+    for &(hash, weight) in weighted_features {
+        if !weight.is_finite() || weight == 0.0 {
+            continue;
+        }
+        let mixed = splitmix64(hash);
+        let bucket = (mixed as usize) % dimensions;
+        if (mixed >> 63) == 0 {
+            acc[bucket] += weight;
+        } else {
+            acc[bucket] -= weight;
+        }
+    }
+    let mut out: Vec<f32> = acc.into_iter().map(|v| v as f32).collect();
+    normalize_f32(&mut out);
+    out
 }
 
 fn extract_weighted_text_features(head: &str, body: &str) -> Vec<(u64, f64)> {
+    extract_weighted_text_features_with_hyperparams(head, body, &CompileHyperparams::default())
+}
+
+fn extract_weighted_text_features_with_hyperparams(
+    head: &str,
+    body: &str,
+    hp: &CompileHyperparams,
+) -> Vec<(u64, f64)> {
     let mut weights = BTreeMap::<u64, f64>::new();
-    for (hash, tf) in extract_text_features(head) {
-        let is_whole_term = (hash & 0xFFFF_FFFF_0000_0000) == (TAG_TERM & 0xFFFF_FFFF_0000_0000);
-        let boost = if is_whole_term { 5.0 } else { 2.5 };
+    let head_feats = extract_text_features(head);
+    let head_term_count = head_feats
+        .iter()
+        .filter(|(h, _)| (h & TAG_MASK) == TAG_TERM)
+        .count()
+        .max(1);
+    // 短い完全タイトル（「富士山」「Mount Fuji」「Android」）が長い派生タイトルより
+    // 必ず高重みになるようタイトル語数で減衰する
+    let len_scale = 1.0 / (1.0 + hp.title_len_decay * (head_term_count.saturating_sub(1) as f64));
+
+    for (hash, tf) in head_feats {
+        let boost = match hash & TAG_MASK {
+            TAG_TERM => hp.title_term_boost * len_scale,
+            TAG_BIGRAM => hp.title_bigram_boost * len_scale,
+            TAG_HIRA_TERM => (hp.title_shingle_boost * 0.45) * len_scale,
+            _ => hp.title_shingle_boost * len_scale,
+        };
         let w = (1.0 + (tf as f64).ln()) * boost;
         *weights.entry(hash).or_default() += w;
     }
     for (hash, tf) in extract_text_features(body) {
-        let w = 1.0 + (tf as f64).ln();
+        let w = (1.0 + (tf as f64).ln()) * feature_tag_scale(hash);
         *weights.entry(hash).or_default() += w;
     }
     weights.into_iter().collect()
 }
 
-/// 任意の UTF-8 テキストから言語非依存の特徴ハッシュと出現回数を取り出す。
+/// タイトル・プロンプトの完全一致検索用に小文字・空白正規化キーを作る。
+pub fn normalize_title_key(text: &str) -> String {
+    let trimmed = text
+        .trim()
+        .trim_end_matches(['?', '？', '!', '！', '.', '。', ',', '、']);
+    let mut out = String::with_capacity(trimmed.len());
+    let mut last_space = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            last_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// クエリからタイトル／フレーズ完全一致用の `(TAG_LINK hash, クエリ占有率 0.0..=1.0)` 列を生成する。
+pub fn extract_title_link_hashes(text: &str) -> Vec<(u64, f64)> {
+    let mut hashes = BTreeMap::<u64, f64>::new();
+    let full = normalize_title_key(text);
+    let full_chars = full.chars().count().max(1) as f64;
+    if !full.is_empty() {
+        let h = tagged_hash(TAG_LINK, full.as_bytes());
+        hashes.insert(h, 1.0);
+    }
+    let mut insert_probe = |key: &str| {
+        let trimmed = key.trim();
+        let c_len = trimmed.chars().count();
+        if c_len < 2 || is_english_function_word(trimmed) {
+            return;
+        }
+        let ratio = (c_len as f64 / full_chars).clamp(0.05, 1.0);
+        let h = tagged_hash(TAG_LINK, trimmed.as_bytes());
+        hashes
+            .entry(h)
+            .and_modify(|r| *r = (*r).max(ratio))
+            .or_insert(ratio);
+    };
+
+    // 空白区切りスパン（1語・2語）と文字種ラン（漢字/カタカナ語等）を占有率付きでプローブ
+    let words: Vec<&str> = full.split_whitespace().collect();
+    for &w in &words {
+        insert_probe(w);
+    }
+    for win in words.windows(2) {
+        if !(is_english_function_word(win[0]) && is_english_function_word(win[1])) {
+            let phrase = format!("{} {}", win[0], win[1]);
+            insert_probe(&phrase);
+        }
+    }
+
+    let mut run = String::new();
+    let mut prev_script: Option<u8> = None;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            let sc = char_script_class(ch);
+            if prev_script.is_some_and(|p| p != sc) {
+                // 文中のひらがな助詞・語尾（「えてください」「について」等）はタイトルプローブにしない
+                if prev_script != Some(1) && run.chars().count() >= 2 {
+                    insert_probe(&run);
+                }
+                run.clear();
+            }
+            prev_script = Some(sc);
+            for lower in ch.to_lowercase() {
+                run.push(lower);
+            }
+        } else {
+            if prev_script != Some(1) && run.chars().count() >= 2 {
+                insert_probe(&run);
+            }
+            run.clear();
+            prev_script = None;
+        }
+    }
+    if prev_script != Some(1) && run.chars().count() >= 2 {
+        insert_probe(&run);
+    }
+
+    hashes.into_iter().collect()
+}
+
+fn is_english_function_word(word: &str) -> bool {
+    matches!(
+        word,
+        "the"
+            | "and"
+            | "for"
+            | "are"
+            | "but"
+            | "not"
+            | "you"
+            | "all"
+            | "can"
+            | "her"
+            | "was"
+            | "one"
+            | "our"
+            | "out"
+            | "has"
+            | "had"
+            | "his"
+            | "how"
+            | "who"
+            | "why"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "will"
+            | "with"
+            | "from"
+            | "that"
+            | "this"
+            | "they"
+            | "them"
+            | "then"
+            | "than"
+            | "there"
+            | "their"
+            | "these"
+            | "those"
+            | "have"
+            | "been"
+            | "were"
+            | "does"
+            | "did"
+            | "doing"
+            | "into"
+            | "about"
+            | "over"
+            | "such"
+            | "should"
+            | "would"
+            | "could"
+            | "some"
+            | "more"
+            | "most"
+            | "very"
+            | "just"
+            | "also"
+            | "tell"
+            | "know"
+            | "like"
+            | "make"
+            | "get"
+            | "use"
+            | "is"
+            | "it"
+            | "in"
+            | "on"
+            | "to"
+            | "of"
+            | "at"
+            | "by"
+            | "an"
+            | "as"
+            | "be"
+            | "do"
+            | "if"
+            | "me"
+            | "my"
+            | "no"
+            | "or"
+            | "so"
+            | "up"
+            | "us"
+            | "we"
+    )
+}
+
+/// 任意の UTF-8 テキストから特徴ハッシュと出現回数を取り出す。
+/// - ASCII 英数字語: 単語本体（`TAG_TERM`）＋隣接2語バイグラム（`TAG_BIGRAM`）
+/// - 漢字: 1文字名詞（「菌」「月」「酒」等）も含めて `TAG_TERM`＋2-3文字シャングル
+/// - カタカナ: 2文字以上 `TAG_TERM`＋2-3文字シャングル
+/// - ひらがな: 助詞・語尾ノイズ爆発を防ぐためシャングルは生成せず語単位 `TAG_HIRA_TERM` のみ
 pub fn extract_text_features(text: &str) -> Vec<(u64, usize)> {
     let mut counts = BTreeMap::<u64, usize>::new();
     let mut run: Vec<char> = Vec::new();
+    let mut prev_ascii_word: Option<String> = None;
 
-    let flush_run = |run: &mut Vec<char>, counts: &mut BTreeMap<u64, usize>| {
+    let flush_run = |run: &mut Vec<char>,
+                     script: Option<u8>,
+                     counts: &mut BTreeMap<u64, usize>,
+                     prev_ascii_word: &mut Option<String>| {
         if run.is_empty() {
             return;
         }
         let len = run.len();
-        if len >= 2 {
-            let s: String = run.iter().collect();
-            let h = TAG_TERM ^ fnv1a_bytes(s.as_bytes());
-            *counts.entry(h).or_default() += 1;
-        }
-        let has_non_ascii = run.iter().any(|c| !c.is_ascii());
-        if has_non_ascii || len >= 4 {
-            for win in run.windows(2) {
-                let s: String = win.iter().collect();
-                let h = TAG_SHINGLE ^ fnv1a_bytes(s.as_bytes());
-                *counts.entry(h).or_default() += 1;
+        let sc = script.unwrap_or(0);
+        match sc {
+            0 => {
+                // ASCII 英数字語（英語機能語はひらがな助詞と同様に TAG_HIRA_TERM で低重み化）
+                if len >= 2 {
+                    let s: String = run.iter().collect();
+                    let is_func = is_english_function_word(&s);
+                    let tag = if is_func { TAG_HIRA_TERM } else { TAG_TERM };
+                    let h = tagged_hash(tag, s.as_bytes());
+                    *counts.entry(h).or_default() += 1;
+                    if !is_func {
+                        if let Some(prev) = prev_ascii_word.as_deref() {
+                            let bigram = format!("{prev} {s}");
+                            let bh = tagged_hash(TAG_BIGRAM, bigram.as_bytes());
+                            *counts.entry(bh).or_default() += 1;
+                        }
+                        *prev_ascii_word = Some(s);
+                    } else {
+                        *prev_ascii_word = None;
+                    }
+                } else {
+                    *prev_ascii_word = None;
+                }
             }
-            for win in run.windows(3) {
-                let s: String = win.iter().collect();
-                let h = TAG_SHINGLE ^ fnv1a_bytes(s.as_bytes()) ^ 0x9E37_79B9_7F4A_7C15;
+            1 => {
+                // ひらがな: シャングルは生成せず語単位のみ（文法語尾による誤ヒット・希釈を防止）
+                *prev_ascii_word = None;
+                if len >= 2 {
+                    let s: String = run.iter().collect();
+                    let h = tagged_hash(TAG_HIRA_TERM, s.as_bytes());
+                    *counts.entry(h).or_default() += 1;
+                }
+            }
+            3 => {
+                // 漢字: 1文字名詞（「菌」「月」「酒」等）も TAG_TERM として保持
+                *prev_ascii_word = None;
+                let s: String = run.iter().collect();
+                let h = tagged_hash(TAG_TERM, s.as_bytes());
                 *counts.entry(h).or_default() += 1;
+                for win in run.windows(2) {
+                    let ws: String = win.iter().collect();
+                    let wh = tagged_hash(TAG_SHINGLE, ws.as_bytes());
+                    *counts.entry(wh).or_default() += 1;
+                }
+                for win in run.windows(3) {
+                    let ws: String = win.iter().collect();
+                    let wh = tagged_hash_salted(TAG_SHINGLE, ws.as_bytes(), 0x9E37_79B9_7F4A_7C15);
+                    *counts.entry(wh).or_default() += 1;
+                }
+            }
+            _ => {
+                // カタカナ・その他非ASCII語
+                *prev_ascii_word = None;
+                if len >= 2 {
+                    let s: String = run.iter().collect();
+                    let h = tagged_hash(TAG_TERM, s.as_bytes());
+                    *counts.entry(h).or_default() += 1;
+                }
+                for win in run.windows(2) {
+                    let ws: String = win.iter().collect();
+                    let wh = tagged_hash(TAG_SHINGLE, ws.as_bytes());
+                    *counts.entry(wh).or_default() += 1;
+                }
+                for win in run.windows(3) {
+                    let ws: String = win.iter().collect();
+                    let wh = tagged_hash_salted(TAG_SHINGLE, ws.as_bytes(), 0x9E37_79B9_7F4A_7C15);
+                    *counts.entry(wh).or_default() += 1;
+                }
             }
         }
         run.clear();
     };
 
+    let mut current_script: Option<u8> = None;
     for ch in text.chars() {
         if ch.is_alphanumeric() {
+            let script = char_script_class(ch);
+            if current_script.is_some_and(|prev| prev != script) {
+                flush_run(&mut run, current_script, &mut counts, &mut prev_ascii_word);
+            }
+            current_script = Some(script);
             for lower in ch.to_lowercase() {
                 run.push(lower);
             }
         } else {
-            flush_run(&mut run, &mut counts);
+            flush_run(&mut run, current_script, &mut counts, &mut prev_ascii_word);
+            current_script = None;
+            if !ch.is_whitespace() && ch != '-' && ch != '\'' {
+                prev_ascii_word = None;
+            }
         }
     }
-    flush_run(&mut run, &mut counts);
+    flush_run(&mut run, current_script, &mut counts, &mut prev_ascii_word);
 
     counts.into_iter().collect()
 }
 
-/// 重み付き特徴群から 256-bit 抽象化バイナリ署名（SimHash `[u64; 4]`）を算出する。
-pub fn compute_simhash(weighted_features: &[(u64, f64)]) -> [u64; 4] {
-    let mut acc = [0.0_f64; 256];
-    for &(hash, weight) in weighted_features {
-        if !weight.is_finite() || weight == 0.0 {
-            continue;
-        }
-        let w0 = splitmix64(hash);
-        let w1 = splitmix64(w0);
-        let w2 = splitmix64(w1);
-        let w3 = splitmix64(w2);
-        let words = [w0, w1, w2, w3];
-        for (word_idx, &word) in words.iter().enumerate() {
-            let base = word_idx * 64;
-            for bit in 0..64 {
-                if (word >> bit) & 1 == 1 {
-                    acc[base + bit] += weight;
-                } else {
-                    acc[base + bit] -= weight;
-                }
-            }
-        }
+fn char_script_class(ch: char) -> u8 {
+    let cp = ch as u32;
+    if ch.is_ascii_alphanumeric() {
+        0
+    } else if (0x3040..=0x309F).contains(&cp) {
+        1 // Hiragana
+    } else if (0x30A0..=0x30FF).contains(&cp) || (0xFF66..=0xFF9F).contains(&cp) {
+        2 // Katakana
+    } else if (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) {
+        3 // CJK Unified Ideographs
+    } else {
+        4
     }
-    let mut sig = [0_u64; 4];
-    for (word_idx, slot) in sig.iter_mut().enumerate() {
-        let base = word_idx * 64;
-        let mut word = 0_u64;
-        for bit in 0..64 {
-            if acc[base + bit] >= 0.0 {
-                word |= 1_u64 << bit;
-            }
-        }
-        *slot = word;
-    }
-    sig
 }
 
-/// 言語固有語を一切使わず、記号・疑問/感嘆・文字密度から 0..=10_000 の表現強度を推定する。
+/// 記号・疑問/感嘆・文字密度から 0..=10_000 の表現強度を推定する。
 pub fn estimate_structural_energy(text: &str) -> u16 {
     let mut score: i32 = 2_500;
     let exclamations = text.matches(['!', '！']).count() as i32;
@@ -1288,15 +3414,224 @@ fn stage_source_auto(
             stager.skipped_disambiguation += 1;
             continue;
         }
-        stager.push_prepared(prepare_source_item(item, max_feats)?)?;
+        if let Some(prep) =
+            prepare_source_item_with_profile(item, max_feats, None, &stager.profile)?
+        {
+            stager.push_prepared(prep)?;
+        } else {
+            stager.skipped_disambiguation += 1;
+        }
     }
     Ok(())
 }
 
-/// 型付きデシリアライズにより、`jawiki.jsqnl` の巨大な不要フィールド（infoboxes/sections/tables等）を
-/// ヒープ確保なしでスキップしながら高速パースする構造体。
+/// コーパス全体から偏りなく代表サンプルを決定論的リザーバーサンプリングで抽出する。
+///
+/// 教師あり校正（1+3 周回）の Phase 1 で、全件ではなく代表サンプルのみを
+/// 教師モデルに見せて概念ルール・ストップ語・初期評価クエリを設計するために使用する。
+pub fn sample_representative_items(
+    inputs: &[&Path],
+    sample_size: usize,
+    skip_disambiguation: bool,
+) -> io::Result<Vec<SourceItem>> {
+    if sample_size == 0 || inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scan_cap = (sample_size.saturating_mul(300)).clamp(10_000, 60_000);
+    let per_source = scan_cap.div_ceil(inputs.len()).max(1);
+    let mut pool = Vec::new();
+    for &path in inputs {
+        let before = pool.len();
+        collect_source_items_limited(
+            path,
+            Some(before + per_source),
+            skip_disambiguation,
+            &mut pool,
+        )?;
+    }
+    if pool.len() <= sample_size {
+        return Ok(pool);
+    }
+
+    // コーパス全体に均等分散するよう決定的ストライド抽出＋決定的ジッタで代表を選択
+    let mut selected = Vec::with_capacity(sample_size);
+    let total = pool.len();
+    let step = total as f64 / sample_size as f64;
+    let mut taken = vec![false; total];
+    let mut rng = 0x517C_C1B7_2722_0A95_u64;
+    for i in 0..sample_size {
+        rng = splitmix64(rng ^ (i as u64));
+        let base = ((i as f64) * step) as usize;
+        let span = (step.floor() as usize).max(1);
+        let mut idx = (base + (rng as usize % span)).min(total - 1);
+        while taken[idx] {
+            idx = (idx + 1) % total;
+        }
+        taken[idx] = true;
+    }
+    for (idx, item) in pool.into_iter().enumerate() {
+        if taken[idx] {
+            selected.push(item);
+        }
+    }
+    Ok(selected)
+}
+
+/// 教師ありアノテーション工程向けに、任意の対応入力から `SourceItem` を最大 `limit` 件抽出する。
+pub fn collect_source_items_limited(
+    path: &Path,
+    limit: Option<usize>,
+    skip_disambiguation: bool,
+    out: &mut Vec<SourceItem>,
+) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut probe = [0_u8; 8];
+    let n = file.read(&mut probe)?;
+    if n == 8 && &probe == LOOPEF01_MAGIC {
+        let file = File::open(path)?;
+        let mut reader = BufReader::with_capacity(1024 * 1024, file);
+        let mut magic = [0_u8; 8];
+        reader.read_exact(&mut magic)?;
+        let mut rec_hdr = [0_u8; 5];
+        let mut skip_vec = [0_u8; 1024];
+        let mut seq = 0_u64;
+        let mut seen = HashSet::<u64>::new();
+        while limit.is_none_or(|m| out.len() < m) {
+            if reader.read_exact(&mut rec_hdr).is_err() {
+                break;
+            }
+            let json_len = u32::from_le_bytes(rec_hdr[0..4].try_into().unwrap()) as usize;
+            if json_len == 0 || json_len > 16 * 1024 * 1024 {
+                break;
+            }
+            if reader.read_exact(&mut skip_vec).is_err() {
+                break;
+            }
+            let mut json_buf = vec![0_u8; json_len];
+            if reader.read_exact(&mut json_buf).is_err() {
+                break;
+            }
+            seq += 1;
+            let Ok(row) = serde_json::from_slice::<FastLoopef01Row>(&json_buf) else {
+                continue;
+            };
+            if let Some(data) = &row.data
+                && skip_disambiguation
+                && is_disambiguation_article(
+                    data.name.as_deref().unwrap_or(""),
+                    data.description.as_deref().unwrap_or(""),
+                    data.summary.as_deref().unwrap_or(""),
+                )
+            {
+                continue;
+            }
+            if let Some(item) = fast_loopef01_to_item(&row, seq) {
+                let h = fnv1a_bytes(format!("{}\0{}", item.title, item.body).as_bytes());
+                if seen.insert(h) {
+                    out.push(item);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if path.extension().and_then(|e| e.to_str()) == Some("jsqnl") {
+        let file = File::open(path)?;
+        let reader = BufReader::with_capacity(1024 * 1024, file);
+        let mut seq = 0_u64;
+        let mut seen = HashSet::<u64>::new();
+        for line in reader.lines().map_while(Result::ok) {
+            if limit.is_some_and(|m| out.len() >= m) {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("--") || !trimmed.starts_with('{') {
+                continue;
+            }
+            seq += 1;
+            let Ok(row) = serde_json::from_str::<FastJsqnlRow>(trimmed) else {
+                continue;
+            };
+            if skip_disambiguation && is_disambiguation_fast_row(&row) {
+                continue;
+            }
+            if let Some(item) = fast_row_to_article(&row, seq) {
+                let h = fnv1a_bytes(format!("{}\0{}", item.title, item.body).as_bytes());
+                if seen.insert(h) {
+                    out.push(item);
+                }
+                continue;
+            }
+            if let Some(payload) = row.payload
+                && let Some(chosen) = payload.chosen
+            {
+                let id_str = row
+                    .id
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or("jsqnl-dialogue");
+                let mut turns = Vec::new();
+                extract_human_assistant_turns(id_str, &chosen, &mut turns);
+                for item in turns {
+                    if limit.is_some_and(|m| out.len() >= m) {
+                        break;
+                    }
+                    let h = fnv1a_bytes(format!("{}\0{}", item.title, item.body).as_bytes());
+                    if seen.insert(h) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let bytes = fs::read(path)?;
+    let root: Value = serde_json::from_slice(&bytes)?;
+    let mut raw_items = Vec::new();
+    match root.get("format").and_then(Value::as_str) {
+        Some("loope-article-vectors-v1") => read_article_json(&root, limit, &mut raw_items)?,
+        Some("loope-dialogues-v1") => read_dialogue_json(&root, limit, &mut raw_items)?,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported source format in {}: {other:?}", path.display()),
+            ));
+        }
+    }
+    let mut seen = HashSet::<u64>::new();
+    for item in raw_items {
+        if limit.is_some_and(|m| out.len() >= m) {
+            break;
+        }
+        if skip_disambiguation && is_disambiguation_article(&item.title, "", &item.body) {
+            continue;
+        }
+        let h = fnv1a_bytes(format!("{}\0{}", item.title, item.body).as_bytes());
+        if seen.insert(h) {
+            out.push(item);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct FastJsqnlRow {
+    #[serde(default)]
+    supervised_v1: bool,
+    external_id: Option<u64>,
+    kind: Option<NodeKind>,
+    title: Option<String>,
+    prompt: Option<String>,
+    body: Option<String>,
+    entity_keys: Option<Vec<String>>,
+    link_keys: Option<Vec<String>>,
+    sequence_group: Option<String>,
+    category: Option<String>,
+    supervised_category: Option<String>,
+    concepts: Option<Vec<String>>,
+    emotion_milli: Option<u16>,
+    quality: Option<u8>,
     archive_row: Option<u64>,
     id: Option<Value>,
     name: Option<String>,
@@ -1318,7 +3653,6 @@ struct DialoguePayloadRef {
     chosen: Option<String>,
 }
 
-/// `.jsqnl` ファイルをバッチ並列パース＋逐次ステージング（39 GB の `jawiki.jsqnl` でも低メモリ・高速）。
 fn stage_jsqnl_parallel(
     path: &Path,
     limit: Option<usize>,
@@ -1328,6 +3662,7 @@ fn stage_jsqnl_parallel(
     let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
     let max_feats = stager.max_kept_features;
     let skip_disambig = stager.skip_disambiguation;
+    let min_quality = stager.min_quality;
     let threads = thread::available_parallelism()
         .map(|p| p.get().clamp(1, 12))
         .unwrap_or(4);
@@ -1368,6 +3703,7 @@ fn stage_jsqnl_parallel(
 
         thread::scope(|scope| {
             let mut handles = Vec::new();
+            let profile_ref = &stager.profile;
             for chunk in batch.chunks(chunk_size) {
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::with_capacity(chunk.len());
@@ -1376,13 +3712,82 @@ fn stage_jsqnl_parallel(
                         let Ok(row) = serde_json::from_str::<FastJsqnlRow>(line) else {
                             continue;
                         };
+                        if row.supervised_v1
+                            || ((row.title.is_some() || row.prompt.is_some()) && row.body.is_some())
+                        {
+                            if row.supervised_v1 && row.quality.unwrap_or(3) < min_quality {
+                                local_skipped += 1;
+                                continue;
+                            }
+                            let mut entity_keys = row.entity_keys.unwrap_or_default();
+                            if let Some(cat) = row
+                                .category
+                                .as_deref()
+                                .or(row.supervised_category.as_deref())
+                                && !cat.trim().is_empty()
+                            {
+                                entity_keys.push(format!("cat:{}", cat.trim()));
+                            }
+                            let mut concept_tail = String::new();
+                            if let Some(concepts) = &row.concepts {
+                                for c in concepts {
+                                    let ct = c.trim();
+                                    if !ct.is_empty() {
+                                        entity_keys.push(format!("sup_concept:{ct}"));
+                                        if !concept_tail.is_empty() {
+                                            concept_tail.push(' ');
+                                        }
+                                        concept_tail.push_str(ct);
+                                    }
+                                }
+                            }
+                            let body = row.body.unwrap_or_default();
+                            let title = row.title.unwrap_or_default();
+                            let prompt = row.prompt.unwrap_or_default();
+                            let mut link_keys = row.link_keys.unwrap_or_default();
+                            if !concept_tail.is_empty() {
+                                for c in row.concepts.unwrap_or_default() {
+                                    if !c.trim().is_empty() {
+                                        link_keys.push(c);
+                                    }
+                                }
+                            }
+                            let item = SourceItem {
+                                external_id: row.external_id.unwrap_or(*seq_id),
+                                kind: row.kind.unwrap_or(NodeKind::Concept),
+                                title,
+                                body,
+                                prompt,
+                                entity_keys,
+                                link_keys,
+                                sequence_group: row.sequence_group,
+                            };
+                            match prepare_source_item_with_profile(
+                                item,
+                                max_feats,
+                                row.emotion_milli,
+                                profile_ref,
+                            ) {
+                                Ok(Some(prep)) => local.push(prep),
+                                Ok(None) => local_skipped += 1,
+                                Err(_) => {}
+                            }
+                            continue;
+                        }
                         if skip_disambig && is_disambiguation_fast_row(&row) {
                             local_skipped += 1;
                             continue;
                         }
                         if let Some(item) = fast_row_to_article(&row, *seq_id) {
-                            if let Ok(prep) = prepare_source_item(item, max_feats) {
-                                local.push(prep);
+                            match prepare_source_item_with_profile(
+                                item,
+                                max_feats,
+                                None,
+                                profile_ref,
+                            ) {
+                                Ok(Some(prep)) => local.push(prep),
+                                Ok(None) => local_skipped += 1,
+                                Err(_) => {}
                             }
                             continue;
                         }
@@ -1397,8 +3802,15 @@ fn stage_jsqnl_parallel(
                             let mut turns = Vec::new();
                             extract_human_assistant_turns(id_str, &chosen, &mut turns);
                             for item in turns {
-                                if let Ok(prep) = prepare_source_item(item, max_feats) {
-                                    local.push(prep);
+                                match prepare_source_item_with_profile(
+                                    item,
+                                    max_feats,
+                                    None,
+                                    profile_ref,
+                                ) {
+                                    Ok(Some(prep)) => local.push(prep),
+                                    Ok(None) => local_skipped += 1,
+                                    Err(_) => {}
                                 }
                             }
                         }
@@ -1447,7 +3859,7 @@ fn stage_jsqnl_parallel(
     Ok(())
 }
 
-/// Wikimedia 系の曖昧さ回避ページを多言語共通で判定して除外する。
+/// Wikimedia 系の曖昧さ回避ページを判定して除外する。
 pub fn is_disambiguation_article(name: &str, desc: &str, summary: &str) -> bool {
     let lower_name = name.to_lowercase();
     let lower_desc = desc.to_lowercase();
@@ -1500,6 +3912,14 @@ fn fast_row_to_article(row: &FastJsqnlRow, fallback_id: u64) -> Option<SourceIte
         (true, true) => name.to_string(),
     };
     let mut entity_keys = Vec::new();
+    if let Some(cat) = row
+        .category
+        .as_deref()
+        .or(row.supervised_category.as_deref())
+        && !cat.trim().is_empty()
+    {
+        entity_keys.push(format!("cat:{}", cat.trim()));
+    }
     if let Some(me) = &row.main_entity
         && let Some(id) = &me.identifier
         && !id.is_empty()
@@ -1531,9 +3951,78 @@ fn fast_row_to_article(row: &FastJsqnlRow, fallback_id: u64) -> Option<SourceIte
     })
 }
 
+#[derive(Deserialize)]
+struct FastLoopef01Row {
+    id: Option<u64>,
+    data: Option<FastArticleData>,
+    relations: Option<FastRelations>,
+}
+
+#[derive(Deserialize)]
+struct FastArticleData {
+    name: Option<String>,
+    description: Option<String>,
+    #[serde(rename = "abstract")]
+    summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FastRelations {
+    main_entity: Option<EntityRef>,
+    additional_entities: Option<Vec<EntityRef>>,
+}
+
+fn fast_loopef01_to_item(row: &FastLoopef01Row, fallback_id: u64) -> Option<SourceItem> {
+    let data = row.data.as_ref()?;
+    let name = data.name.as_deref().unwrap_or("").trim();
+    let desc = data.description.as_deref().unwrap_or("").trim();
+    let summary = data.summary.as_deref().unwrap_or("").trim();
+    if name.is_empty() && summary.is_empty() {
+        return None;
+    }
+    let body = match (desc.is_empty(), summary.is_empty()) {
+        (false, false) => format!("{desc} — {summary}"),
+        (false, true) => desc.to_string(),
+        (true, false) => summary.to_string(),
+        (true, true) => name.to_string(),
+    };
+    let mut entity_keys = Vec::new();
+    if let Some(rel) = &row.relations {
+        if let Some(me) = &rel.main_entity
+            && let Some(id) = &me.identifier
+            && !id.is_empty()
+        {
+            entity_keys.push(id.clone());
+        }
+        if let Some(add) = &rel.additional_entities {
+            for ent in add.iter().take(16) {
+                if let Some(id) = &ent.identifier
+                    && !id.is_empty()
+                {
+                    entity_keys.push(id.clone());
+                }
+            }
+        }
+    }
+    let mut link_keys = Vec::new();
+    if !name.is_empty() {
+        link_keys.push(name.to_string());
+    }
+    Some(SourceItem {
+        external_id: row.id.unwrap_or(fallback_id),
+        kind: NodeKind::Concept,
+        title: name.to_string(),
+        body,
+        prompt: String::new(),
+        entity_keys,
+        link_keys,
+        sequence_group: None,
+    })
+}
+
 fn stage_loopef01(path: &Path, limit: Option<usize>, stager: &mut StreamStager) -> io::Result<()> {
     let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
     let mut magic = [0_u8; 8];
     reader.read_exact(&mut magic)?;
     if &magic != LOOPEF01_MAGIC {
@@ -1544,48 +4033,128 @@ fn stage_loopef01(path: &Path, limit: Option<usize>, stager: &mut StreamStager) 
     }
 
     let max_feats = stager.max_kept_features;
-    let mut count = 0_usize;
+    let skip_disambig = stager.skip_disambiguation;
+    let threads = thread::available_parallelism()
+        .map(|p| p.get().clamp(1, 12))
+        .unwrap_or(4);
+    const BATCH_RECS: usize = 4096;
+
+    let mut staged_count = 0_usize;
+    let mut seq_no = 0_u64;
     let mut rec_hdr = [0_u8; 5];
     let mut skip_vec = [0_u8; 1024];
+    let mut batch: Vec<(u64, Vec<u8>)> = Vec::with_capacity(BATCH_RECS);
 
     loop {
+        batch.clear();
+        while batch.len() < BATCH_RECS {
+            if let Some(max) = limit
+                && staged_count + batch.len() >= max
+            {
+                break;
+            }
+            match reader.read_exact(&mut rec_hdr) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(err),
+            }
+            let json_len = u32::from_le_bytes(rec_hdr[0..4].try_into().unwrap()) as usize;
+            if json_len == 0 || json_len > 16 * 1024 * 1024 {
+                break;
+            }
+            if reader.read_exact(&mut skip_vec).is_err() {
+                break;
+            }
+            let mut json_buf = vec![0_u8; json_len];
+            if reader.read_exact(&mut json_buf).is_err() {
+                break;
+            }
+            seq_no += 1;
+            batch.push((seq_no, json_buf));
+        }
+        if batch.is_empty() {
+            break;
+        }
+
+        let chunk_size = batch.len().div_ceil(threads).max(1);
+        let mut prepared_batch: Vec<PreparedItem> = Vec::with_capacity(batch.len());
+        let mut batch_skipped = 0_usize;
+
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let profile_ref = &stager.profile;
+            for chunk in batch.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    let mut local_skipped = 0_usize;
+                    for (seq_id, json_buf) in chunk {
+                        let Ok(row) = serde_json::from_slice::<FastLoopef01Row>(json_buf) else {
+                            continue;
+                        };
+                        if let Some(data) = &row.data
+                            && skip_disambig
+                            && is_disambiguation_article(
+                                data.name.as_deref().unwrap_or(""),
+                                data.description.as_deref().unwrap_or(""),
+                                data.summary.as_deref().unwrap_or(""),
+                            )
+                        {
+                            local_skipped += 1;
+                            continue;
+                        }
+                        if let Some(item) = fast_loopef01_to_item(&row, *seq_id) {
+                            match prepare_source_item_with_profile(
+                                item,
+                                max_feats,
+                                None,
+                                profile_ref,
+                            ) {
+                                Ok(Some(prep)) => local.push(prep),
+                                Ok(None) => local_skipped += 1,
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    (local, local_skipped)
+                }));
+            }
+            for handle in handles {
+                let (local, skipped) = handle.join().expect("loopef01 parse worker panicked");
+                prepared_batch.extend(local);
+                batch_skipped += skipped;
+            }
+        });
+        stager.skipped_disambiguation += batch_skipped;
+
+        for prep in prepared_batch {
+            if let Some(max) = limit
+                && staged_count >= max
+            {
+                break;
+            }
+            stager.push_prepared(prep)?;
+            staged_count += 1;
+            if staged_count.is_multiple_of(500_000) {
+                eprintln!(
+                    "[loope-compile] Pass 1/5: staged {} LOOPEF01 records from {}...",
+                    staged_count,
+                    path.display()
+                );
+            }
+        }
         if let Some(max) = limit
-            && count >= max
+            && staged_count >= max
         {
             break;
         }
-        match reader.read_exact(&mut rec_hdr) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(err) => return Err(err),
-        }
-        let json_len = u32::from_le_bytes(rec_hdr[0..4].try_into().unwrap()) as usize;
-        if json_len == 0 || json_len > 16 * 1024 * 1024 {
-            break;
-        }
-        if reader.read_exact(&mut skip_vec).is_err() {
-            break;
-        }
-        let mut json_buf = vec![0_u8; json_len];
-        if reader.read_exact(&mut json_buf).is_err() {
-            break;
-        }
-        let Ok(val) = serde_json::from_slice::<Value>(&json_buf) else {
-            break;
-        };
-        if let Some(item) = parse_article_value(&val, count as u64) {
-            if stager.skip_disambiguation && is_disambiguation_article(&item.title, "", &item.body)
-            {
-                stager.skipped_disambiguation += 1;
-                continue;
-            }
-            stager.push_prepared(prepare_source_item(item, max_feats)?)?;
-            count += 1;
-            if count.is_multiple_of(100_000) {
-                eprintln!("[loope-compile] staged {count} LOOPEF01 records...");
-            }
-        }
     }
+
+    eprintln!(
+        "[loope-compile] Pass 1/5 done: staged {} records (skipped {} disambiguation) from {}",
+        staged_count,
+        stager.skipped_disambiguation,
+        path.display()
+    );
     Ok(())
 }
 
@@ -1692,7 +4261,8 @@ fn read_dialogue_json(
 }
 
 fn extract_human_assistant_turns(id_str: &str, chosen: &str, out: &mut Vec<SourceItem>) {
-    let mut added = 0_usize;
+    // 2ターン目以降の追質問（「They don't have to be funny.」「All right, so how do we start?」等）は
+    // 前ターン文脈なしでは意味が破綻するため、自己完結した先頭ターン（Turn 0）のみを知識化する。
     let mut current_prompt = String::new();
     for block in chosen.split("\n\n") {
         let trimmed = block.trim();
@@ -1702,7 +4272,7 @@ fn extract_human_assistant_turns(id_str: &str, chosen: &str, out: &mut Vec<Sourc
             let reply = rest.trim();
             if !current_prompt.is_empty() && !reply.is_empty() {
                 out.push(SourceItem {
-                    external_id: fnv1a_bytes(format!("{id_str}:{added}").as_bytes()),
+                    external_id: fnv1a_bytes(format!("{id_str}:0").as_bytes()),
                     kind: NodeKind::Dialogue,
                     title: truncate_chars(&current_prompt, 80),
                     body: reply.to_string(),
@@ -1711,8 +4281,7 @@ fn extract_human_assistant_turns(id_str: &str, chosen: &str, out: &mut Vec<Sourc
                     link_keys: Vec::new(),
                     sequence_group: Some(id_str.to_string()),
                 });
-                added += 1;
-                current_prompt.clear();
+                break;
             }
         }
     }
@@ -1784,18 +4353,19 @@ fn collect_entity_identifiers(val: Option<&Value>, out: &mut Vec<String>) {
     }
 }
 
-fn flatten_index(map: BTreeMap<u64, (u32, Vec<u32>)>) -> (Vec<IndexBucket>, Vec<u32>) {
+fn flatten_index(map: &BTreeMap<u64, (u32, Vec<u32>)>) -> (Vec<IndexBucket>, Vec<u32>) {
     let mut buckets = Vec::with_capacity(map.len());
     let mut postings = Vec::new();
-    for (feature_hash, (df, list)) in map {
+    for (&feature_hash, (df, list)) in map {
         let start = postings.len() as u32;
         let len = list.len().min(u16::MAX as usize) as u16;
         postings.extend_from_slice(&list[..usize::from(len)]);
         buckets.push(IndexBucket {
             feature_hash,
-            df,
+            df: *df,
             start,
             len,
+            cf: 1,
         });
     }
     (buckets, postings)
@@ -1807,31 +4377,119 @@ fn make_temp_path(out_path: &Path, tag: &str) -> PathBuf {
     out_path.with_extension(format!("loope.{tag}.{}.{serial}.tmp", std::process::id()))
 }
 
-fn write_loopeb01_with_payload_file(
+fn read_and_parse_header(file: &mut File) -> io::Result<ParsedHeader> {
+    let mut header = [0_u8; HEADER_SIZE_V2];
+    file.read_exact(&mut header)?;
+    let is_v3 = &header[0..8] == BINARY_MAGIC;
+    let is_v2 = &header[0..8] == BINARY_MAGIC_V2;
+    if !is_v3 && !is_v2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid LOOPEB02/LOOPEB03 magic header",
+        ));
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    if (is_v3 && version != BINARY_VERSION) || (is_v2 && version != BINARY_VERSION_V2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported binary version {version}"),
+        ));
+    }
+    let dimensions = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+    if dimensions == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid zero dimensions in LOOPE header",
+        ));
+    }
+
+    let (
+        category_count,
+        major_count,
+        categories_offset,
+        category_vectors_offset,
+        category_names_offset,
+    ) = if is_v3 {
+        let mut ext = [0_u8; HEADER_SIZE - HEADER_SIZE_V2];
+        file.read_exact(&mut ext)?;
+        (
+            u32::from_le_bytes(header[88..92].try_into().unwrap()) as usize,
+            u32::from_le_bytes(header[92..96].try_into().unwrap()) as usize,
+            u64::from_le_bytes(ext[0..8].try_into().unwrap()),
+            u64::from_le_bytes(ext[8..16].try_into().unwrap()),
+            u64::from_le_bytes(ext[16..24].try_into().unwrap()),
+        )
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+
+    Ok(ParsedHeader {
+        version,
+        dimensions,
+        node_count: u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize,
+        bucket_count: u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize,
+        edge_count: u64::from_le_bytes(header[24..32].try_into().unwrap()) as usize,
+        posting_count: u64::from_le_bytes(header[32..40].try_into().unwrap()) as usize,
+        nodes_offset: u64::from_le_bytes(header[40..48].try_into().unwrap()),
+        vectors_offset: u64::from_le_bytes(header[48..56].try_into().unwrap()),
+        edges_offset: u64::from_le_bytes(header[56..64].try_into().unwrap()),
+        buckets_offset: u64::from_le_bytes(header[64..72].try_into().unwrap()),
+        postings_offset: u64::from_le_bytes(header[72..80].try_into().unwrap()),
+        payloads_offset: u64::from_le_bytes(header[80..88].try_into().unwrap()),
+        category_count,
+        major_count,
+        categories_offset,
+        category_vectors_offset,
+        category_names_offset,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_loopeb03_files(
     out_path: &Path,
+    dimensions: usize,
     nodes: &[BinaryNode],
+    vectors_file_path: &Path,
     edges: &[BinaryEdge],
     buckets: &[IndexBucket],
     postings: &[u32],
     payload_file_path: &Path,
+    categories: &[BinaryCategory],
+    major_count: usize,
+    category_vectors_file_path: &Path,
+    category_names_pool: &[u8],
 ) -> io::Result<()> {
     let nodes_offset = HEADER_SIZE as u64;
-    let edges_offset = nodes_offset + (nodes.len() * NODE_RECORD_SIZE) as u64;
-    let index_offset = edges_offset + (edges.len() * EDGE_RECORD_SIZE) as u64;
-    let payload_offset =
-        index_offset + (buckets.len() * BUCKET_RECORD_SIZE) as u64 + (postings.len() * 4) as u64;
+    let vectors_offset = nodes_offset + (nodes.len() * NODE_RECORD_SIZE) as u64;
+    let edges_offset = vectors_offset + (nodes.len() as u64) * (dimensions as u64) * 4;
+    let buckets_offset = edges_offset + (edges.len() * EDGE_RECORD_SIZE) as u64;
+    let postings_offset = buckets_offset + (buckets.len() * BUCKET_RECORD_SIZE) as u64;
+    let categories_offset = postings_offset + (postings.len() * 4) as u64;
+    let category_vectors_offset =
+        categories_offset + (categories.len() * CATEGORY_RECORD_SIZE) as u64;
+    let category_names_offset =
+        category_vectors_offset + (categories.len() as u64) * (dimensions as u64) * 4;
+    let payloads_offset = category_names_offset + category_names_pool.len() as u64;
 
     let mut header = [0_u8; HEADER_SIZE];
     header[0..8].copy_from_slice(BINARY_MAGIC);
     header[8..12].copy_from_slice(&BINARY_VERSION.to_le_bytes());
-    header[12..16].copy_from_slice(&(nodes.len() as u32).to_le_bytes());
-    header[16..24].copy_from_slice(&(edges.len() as u64).to_le_bytes());
-    header[24..28].copy_from_slice(&(buckets.len() as u32).to_le_bytes());
-    header[28..36].copy_from_slice(&(postings.len() as u64).to_le_bytes());
-    header[36..44].copy_from_slice(&nodes_offset.to_le_bytes());
-    header[44..52].copy_from_slice(&edges_offset.to_le_bytes());
-    header[52..60].copy_from_slice(&index_offset.to_le_bytes());
-    header[60..64].copy_from_slice(&(payload_offset as u32).to_le_bytes());
+    header[12..16].copy_from_slice(&(dimensions as u32).to_le_bytes());
+    header[16..20].copy_from_slice(&(nodes.len() as u32).to_le_bytes());
+    header[20..24].copy_from_slice(&(buckets.len() as u32).to_le_bytes());
+    header[24..32].copy_from_slice(&(edges.len() as u64).to_le_bytes());
+    header[32..40].copy_from_slice(&(postings.len() as u64).to_le_bytes());
+    header[40..48].copy_from_slice(&nodes_offset.to_le_bytes());
+    header[48..56].copy_from_slice(&vectors_offset.to_le_bytes());
+    header[56..64].copy_from_slice(&edges_offset.to_le_bytes());
+    header[64..72].copy_from_slice(&buckets_offset.to_le_bytes());
+    header[72..80].copy_from_slice(&postings_offset.to_le_bytes());
+    header[80..88].copy_from_slice(&payloads_offset.to_le_bytes());
+    header[88..92].copy_from_slice(&(categories.len() as u32).to_le_bytes());
+    header[92..96].copy_from_slice(&(major_count as u32).to_le_bytes());
+    header[96..104].copy_from_slice(&categories_offset.to_le_bytes());
+    header[104..112].copy_from_slice(&category_vectors_offset.to_le_bytes());
+    header[112..120].copy_from_slice(&category_names_offset.to_le_bytes());
 
     let temp = make_temp_path(out_path, "out");
     let mut file = File::create_new(&temp)?;
@@ -1842,6 +4500,8 @@ fn write_loopeb01_with_payload_file(
         for node in nodes {
             writer.write_all(&encode_node(node))?;
         }
+        let mut vec_reader = BufReader::with_capacity(1024 * 1024, File::open(vectors_file_path)?);
+        io::copy(&mut vec_reader, &mut writer)?;
         for edge in edges {
             writer.write_all(&encode_edge(edge))?;
         }
@@ -1850,6 +4510,17 @@ fn write_loopeb01_with_payload_file(
         }
         for &posting in postings {
             writer.write_all(&posting.to_le_bytes())?;
+        }
+        for cat in categories {
+            writer.write_all(&encode_category(cat))?;
+        }
+        if !categories.is_empty() {
+            let mut cat_vec_reader =
+                BufReader::with_capacity(256 * 1024, File::open(category_vectors_file_path)?);
+            io::copy(&mut cat_vec_reader, &mut writer)?;
+        }
+        if !category_names_pool.is_empty() {
+            writer.write_all(category_names_pool)?;
         }
         let mut payload_reader =
             BufReader::with_capacity(1024 * 1024, File::open(payload_file_path)?);
@@ -1867,6 +4538,28 @@ fn write_loopeb01_with_payload_file(
     final_res
 }
 
+fn encode_category(cat: &BinaryCategory) -> [u8; CATEGORY_RECORD_SIZE] {
+    let mut out = [0_u8; CATEGORY_RECORD_SIZE];
+    out[0..4].copy_from_slice(&cat.category_id.to_le_bytes());
+    out[4..8].copy_from_slice(&cat.major_id.to_le_bytes());
+    out[8..12].copy_from_slice(&cat.node_start.to_le_bytes());
+    out[12..16].copy_from_slice(&cat.node_end.to_le_bytes());
+    out[16..24].copy_from_slice(&cat.name_offset.to_le_bytes());
+    out[24..28].copy_from_slice(&cat.name_len.to_le_bytes());
+    out
+}
+
+fn decode_category(raw: &[u8]) -> BinaryCategory {
+    BinaryCategory {
+        category_id: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+        major_id: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+        node_start: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+        node_end: u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+        name_offset: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+        name_len: u32::from_le_bytes(raw[24..28].try_into().unwrap()),
+    }
+}
+
 fn encode_node(node: &BinaryNode) -> [u8; NODE_RECORD_SIZE] {
     let mut out = [0_u8; NODE_RECORD_SIZE];
     out[0..8].copy_from_slice(&node.external_id.to_le_bytes());
@@ -1874,32 +4567,22 @@ fn encode_node(node: &BinaryNode) -> [u8; NODE_RECORD_SIZE] {
     out[12] = node.kind as u8;
     out[13] = node.edge_len;
     out[14..16].copy_from_slice(&node.energy_milli.to_le_bytes());
-    for (i, &w) in node.signature.iter().enumerate() {
-        let base = 16 + i * 8;
-        out[base..base + 8].copy_from_slice(&w.to_le_bytes());
-    }
-    out[48..52].copy_from_slice(&node.edge_start.to_le_bytes());
-    out[52..56].copy_from_slice(&node.payload_len.to_le_bytes());
-    out[56..64].copy_from_slice(&node.payload_offset.to_le_bytes());
+    out[16..20].copy_from_slice(&node.edge_start.to_le_bytes());
+    out[20..24].copy_from_slice(&node.payload_len.to_le_bytes());
+    out[24..32].copy_from_slice(&node.payload_offset.to_le_bytes());
     out
 }
 
 fn decode_node(raw: &[u8]) -> BinaryNode {
-    let mut signature = [0_u64; 4];
-    for (i, slot) in signature.iter_mut().enumerate() {
-        let base = 16 + i * 8;
-        *slot = u64::from_le_bytes(raw[base..base + 8].try_into().unwrap());
-    }
     BinaryNode {
         external_id: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
         category: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
         kind: NodeKind::from_u8(raw[12]),
         edge_len: raw[13],
         energy_milli: u16::from_le_bytes(raw[14..16].try_into().unwrap()),
-        signature,
-        edge_start: u32::from_le_bytes(raw[48..52].try_into().unwrap()),
-        payload_len: u32::from_le_bytes(raw[52..56].try_into().unwrap()),
-        payload_offset: u64::from_le_bytes(raw[56..64].try_into().unwrap()),
+        edge_start: u32::from_le_bytes(raw[16..20].try_into().unwrap()),
+        payload_len: u32::from_le_bytes(raw[20..24].try_into().unwrap()),
+        payload_offset: u64::from_le_bytes(raw[24..32].try_into().unwrap()),
     }
 }
 
@@ -1926,7 +4609,7 @@ fn encode_bucket(bucket: &IndexBucket) -> [u8; BUCKET_RECORD_SIZE] {
     out[8..12].copy_from_slice(&bucket.df.to_le_bytes());
     out[12..16].copy_from_slice(&bucket.start.to_le_bytes());
     out[16..18].copy_from_slice(&bucket.len.to_le_bytes());
-    out[18..20].copy_from_slice(&0_u16.to_le_bytes());
+    out[18..20].copy_from_slice(&bucket.cf.max(1).to_le_bytes());
     out
 }
 
@@ -1936,6 +4619,7 @@ fn decode_bucket(raw: &[u8]) -> IndexBucket {
         df: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
         start: u32::from_le_bytes(raw[12..16].try_into().unwrap()),
         len: u16::from_le_bytes(raw[16..18].try_into().unwrap()),
+        cf: u16::from_le_bytes(raw[18..20].try_into().unwrap()).max(1),
     }
 }
 
@@ -1945,7 +4629,7 @@ fn check_loope_extension(path: &Path) -> io::Result<()> {
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected a .loope output file",
+        "expected a .loope file",
     ))
 }
 

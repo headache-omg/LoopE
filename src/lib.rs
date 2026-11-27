@@ -1,6 +1,5 @@
-//! LoopE (Loop Elevation) の反復と分岐を検証するためのライブラリ。
+//! LoopE (Loop Elevation) の反復・分岐・複数記憶DBグラフ推論ライブラリ。
 
-pub mod chat;
 pub mod compiler;
 pub mod core;
 pub mod drip;
@@ -8,6 +7,5 @@ pub mod graph_engine;
 pub mod inference;
 pub mod knowledge;
 pub mod learning;
-pub mod merge;
 pub mod parameters;
-pub mod vector_compiler;
+pub mod teacher;
