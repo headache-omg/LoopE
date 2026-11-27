@@ -1316,8 +1316,23 @@ impl BinaryGraphDb {
 
         let new_id = m.nodes.len() as u32;
         let head_text = format!("{title} {prompt}");
-        let features = extract_weighted_text_features(&head_text, &body);
         let combined = format!("{head_text} {body}");
+        // 256段フェイルクローズ安全ゲート: 人為的攻撃ペイロードの追加記憶DB注入を構造的に拒否
+        let inject_seal =
+            crate::safety::evaluate_text(crate::safety::SafetyScope::Inject, &combined);
+        if !inject_seal.verify(
+            crate::safety::SafetyScope::Inject,
+            crate::safety::digest_text(&combined),
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "blocked by 256-stage safety gate ({})",
+                    inject_seal.reason()
+                ),
+            ));
+        }
+        let features = extract_weighted_text_features(&head_text, &body);
         let energy_milli = estimate_structural_energy(&combined);
         let total_docs = (m.nodes.len() + 1) as f64;
 
@@ -2096,6 +2111,15 @@ fn prepare_source_item_with_profile(
     }
 
     let head = format!("{} {}", item.title, item.prompt);
+    let safety_text = format!("{head} {}", item.body);
+    let compile_seal =
+        crate::safety::evaluate_text(crate::safety::SafetyScope::Compile, &safety_text);
+    if !compile_seal.verify(
+        crate::safety::SafetyScope::Compile,
+        crate::safety::digest_text(&safety_text),
+    ) {
+        return Ok(None);
+    }
     let mut feat_map: BTreeMap<u64, f64> =
         extract_weighted_text_features_with_hyperparams(&head, &item.body, &profile.hyperparams)
             .into_iter()

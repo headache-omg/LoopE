@@ -2,6 +2,7 @@
 
 use crate::drip::AttentionDrip;
 use crate::parameters::LPar;
+use crate::safety::{SafetyScope, SafetySeal, digest_tokens, evaluate_tokens};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopDecision {
@@ -69,11 +70,24 @@ impl<D: AttentionDrip> LoopE<D> {
     }
 
     /// 1回の反復サイクル内で `Emit(u32)` によりトークン列を段階的に確定させながら、
-    /// `max_iterations` の枠内で反復を継続する。
+    /// `max_iterations` の枠内で反復を継続する（256段フェイルクローズ検証付き）。
     pub fn run_sequence(&mut self, context: &[u32]) -> SequenceExit {
+        let seal = evaluate_tokens(SafetyScope::CoreExecution, context);
+        if !seal.verify(SafetyScope::CoreExecution, digest_tokens(context)) {
+            return SequenceExit::Break(Vec::new());
+        }
+        self.run_sequence_with_seal(context, &seal)
+    }
+
+    /// 外部検証済み `SafetySeal` を伴って反復を実行する。シールが無効・欠損・改ざん時は即沈黙する。
+    pub fn run_sequence_with_seal(&mut self, context: &[u32], seal: &SafetySeal) -> SequenceExit {
+        if !seal.verify(SafetyScope::CoreExecution, digest_tokens(context)) {
+            return SequenceExit::Break(Vec::new());
+        }
         let mut working_context = context.to_vec();
-        run_drip_sequence(
+        run_drip_sequence_sealed(
             (0..self.max_iterations).map(|_| ()),
+            seal,
             &mut working_context,
             |buf| self.drip.evaluate(buf),
             |buf, token| buf.push(token),
@@ -83,9 +97,14 @@ impl<D: AttentionDrip> LoopE<D> {
     /// 1回の反復サイクル内で `Emit(u32)` によりトークン列を段階的に確定させながら、
     /// `LPar` の枠内で反復を継続する（`max_iterations` の代わりに `drip_count` を上限とする）。
     pub fn run_sequence_with_lpar(&mut self, context: &[u32], drip_count: &LPar) -> SequenceExit {
+        let seal = evaluate_tokens(SafetyScope::CoreExecution, context);
+        if !seal.verify(SafetyScope::CoreExecution, digest_tokens(context)) {
+            return SequenceExit::Break(Vec::new());
+        }
         let mut working_context = context.to_vec();
-        run_drip_sequence(
+        run_drip_sequence_sealed(
             drip_count.executions(),
+            &seal,
             &mut working_context,
             |buf| self.drip.evaluate(buf),
             |buf, token| buf.push(token),
@@ -93,22 +112,36 @@ impl<D: AttentionDrip> LoopE<D> {
     }
 }
 
-pub(crate) fn run_drip_sequence<S>(
+pub(crate) fn run_drip_sequence_sealed<S>(
     executions: impl Iterator<Item = ()>,
+    seal: &SafetySeal,
     state: &mut S,
     mut evaluate: impl FnMut(&mut S) -> LoopDecision,
     mut on_emit: impl FnMut(&mut S, u32),
 ) -> SequenceExit {
+    // 256段安全シールが未検証・改ざん・ブロック状態なら一切発話せず即座に沈黙（Break）する。
+    if !seal.verify_active() {
+        return SequenceExit::Break(Vec::new());
+    }
     let mut emitted = Vec::new();
     for () in executions {
+        if !seal.verify_active() {
+            return SequenceExit::Break(Vec::new());
+        }
         match evaluate(state) {
             LoopDecision::Continue => continue,
             LoopDecision::Emit(token) => {
+                if !seal.verify_active() {
+                    return SequenceExit::Break(Vec::new());
+                }
                 emitted.push(token);
                 on_emit(state, token);
             }
             LoopDecision::Finish => return SequenceExit::Finished(emitted),
             LoopDecision::Return(token) => {
+                if !seal.verify_active() {
+                    return SequenceExit::Break(Vec::new());
+                }
                 emitted.push(token);
                 on_emit(state, token);
                 return SequenceExit::Finished(emitted);

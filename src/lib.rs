@@ -8,4 +8,5 @@ pub mod inference;
 pub mod knowledge;
 pub mod learning;
 pub mod parameters;
+pub mod safety;
 pub mod teacher;

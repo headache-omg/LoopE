@@ -14,6 +14,7 @@ use loope::graph_engine::{GraphEngine, GraphQueryConfig, make_parameters};
 use loope::knowledge::DEFAULT_DIMENSIONS;
 use loope::learning::PostLearning;
 use loope::parameters::LPar;
+use loope::safety::SAFETY_STAGE_COUNT;
 use serde::{Deserialize, Serialize};
 
 const INDEX_HTML: &str = include_str!("loope_gui.html");
@@ -31,6 +32,7 @@ struct StatusResponse {
     total_nodes: usize,
     mount_ms: f64,
     demo_mode: bool,
+    safety_stages: usize,
     dbs: Vec<MountedDbInfo>,
 }
 
@@ -176,6 +178,7 @@ fn status_from_state(state: &AppState) -> StatusResponse {
         total_nodes: state.bank.total_nodes(),
         mount_ms: state.mount_ms,
         demo_mode: state.demo_mode,
+        safety_stages: SAFETY_STAGE_COUNT,
         dbs: state.bank.summary(),
     }
 }

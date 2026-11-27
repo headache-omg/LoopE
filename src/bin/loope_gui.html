@@ -309,6 +309,7 @@
     function updateStatusUI(data) {
       document.getElementById("dimPill").textContent = `LOOPEB03 · ${data.dimensions}D f32`;
       document.getElementById("headerStatus").innerHTML = `
+        <span class="pill ok">Gate: ${data.safety_stages || 256} stages</span>
         <span class="pill ok">DBs: ${data.dbs.length}</span>
         <span class="pill info">Nodes: ${data.total_nodes.toLocaleString()}</span>
         <span>mount ${data.mount_ms.toFixed(2)} ms</span>

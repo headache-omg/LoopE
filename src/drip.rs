@@ -2,6 +2,7 @@
 
 use crate::core::LoopDecision;
 use crate::parameters::{EPar, GPar, JudgmentParameters};
+use crate::safety::{SafetyScope, SafetySeal, evaluate_tokens};
 
 /// LoopE が一反復ごとに呼ぶ演算器。
 pub trait AttentionDrip {
@@ -163,6 +164,22 @@ impl ReevaluationPolicy {
         signals: &[CandidateSignal],
         parameters: JudgmentParameters,
     ) -> LoopDecision {
+        let tokens: Vec<u32> = signals.iter().map(|s| s.token).collect();
+        let seal = evaluate_tokens(SafetyScope::CoreExecution, &tokens);
+        self.decide_sealed(evidence_similarity, signals, parameters, &seal)
+    }
+
+    /// 256段検証済み `SafetySeal` を要求するフェイルクローズ判定。シールが無効なら即 `Break` する。
+    pub fn decide_sealed(
+        &self,
+        evidence_similarity: f32,
+        signals: &[CandidateSignal],
+        parameters: JudgmentParameters,
+        seal: &SafetySeal,
+    ) -> LoopDecision {
+        if !seal.verify_active() {
+            return LoopDecision::Break;
+        }
         let threshold = if self.min_similarity_threshold.is_finite() {
             self.min_similarity_threshold
         } else {

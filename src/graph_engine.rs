@@ -14,11 +14,12 @@ use crate::compiler::{
     detect_query_language, extract_text_features, extract_title_link_hashes, feature_tag_scale,
     is_content_term_hash, is_japanese_query_helper_hash, is_unigram_content_term_hash,
 };
-use crate::core::{LoopDecision, SequenceExit, run_drip_sequence};
+use crate::core::{LoopDecision, SequenceExit, run_drip_sequence_sealed};
 use crate::drip::{CandidateSignal, DripStages, ReevaluationPolicy};
 use crate::inference::DripVectorState;
 use crate::knowledge::cosine_similarity;
 use crate::parameters::{EPar, GPar, JudgmentParameters, LPar};
+use crate::safety::{SafetyScope, SafetySeal, digest_text, evaluate_text};
 
 /// 複数マウントDBを横断するノード識別子。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -135,8 +136,8 @@ impl<'a> GraphEngine<'a> {
         Self { bank }
     }
 
-    /// 任意の UTF-8 クエリに対し、全マウントDBの O(log M) 特徴索引でエントリを特定し、
-    /// 関連エッジ・物理近接領域・追加記憶クロスリンクを LoopE の `DripStages` で辿る。
+    /// 任意の UTF-8 クエリに対し、256段構造安全ゲートを完走したうえで全マウントDBの O(log M) 特徴索引で
+    /// エントリを特定し、関連エッジ・物理近接領域・追加記憶クロスリンクを LoopE の `DripStages` で辿る。
     pub fn run(
         &self,
         query: &str,
@@ -144,8 +145,53 @@ impl<'a> GraphEngine<'a> {
         parameters: JudgmentParameters,
         config: GraphQueryConfig,
     ) -> GraphOutcome {
+        let query_seal = evaluate_text(SafetyScope::Query, query);
+        self.run_with_seal(query, drip_count, parameters, config, &query_seal)
+    }
+
+    /// 検証済み 256 段 `SafetySeal` を伴って推論を実行する。
+    /// シールが未完走・欠損・改ざん・ブロック状態の場合は即座に沈黙（`Break`）を返す。
+    pub fn run_with_seal(
+        &self,
+        query: &str,
+        drip_count: &LPar,
+        parameters: JudgmentParameters,
+        config: GraphQueryConfig,
+        query_seal: &SafetySeal,
+    ) -> GraphOutcome {
         let dimensions = self.bank.dimensions();
         let detected_language = detect_query_language(query);
+
+        // 0. 256段フェイルクローズ安全ゲート検証（未完走・改ざん・人為的攻撃時は即沈黙）
+        if !query_seal.verify(SafetyScope::Query, digest_text(query)) {
+            return GraphOutcome {
+                status: "Break".to_string(),
+                detected_language,
+                dimensions,
+                routed_category: None,
+                category_coverage: 0.0,
+                entry_activation: 0.0,
+                entry_lookup_ms: 0.0,
+                drip_ms: 0.0,
+                payload_seek_ms: 0.0,
+                final_anchor_similarity: 0.0,
+                assembled_text: String::new(),
+                steps: vec![DripStepTrace {
+                    step: 1,
+                    decision: "Break".to_string(),
+                    db_name: None,
+                    node_id: None,
+                    via: format!(
+                        "safety-gate-break ({}, stages={})",
+                        query_seal.reason(),
+                        query_seal.stages_executed()
+                    ),
+                    anchor_similarity: 0.0,
+                    current_similarity: 0.0,
+                }],
+                visited: Vec::new(),
+            };
+        }
         let eligible_dbs: Vec<usize> = (0..self.bank.db_count())
             .filter(|&idx| self.bank.db_lang(idx).matches(detected_language))
             .collect();
@@ -756,6 +802,7 @@ impl<'a> GraphEngine<'a> {
         let mut state = GraphDripState::new(anchor_vector, parameters);
         let mut walker = GraphDripWalker {
             bank: self.bank,
+            query_seal,
             entry_candidates,
             node_activations,
             total_query_weight,
@@ -768,8 +815,9 @@ impl<'a> GraphEngine<'a> {
         };
 
         let mut runner = (&mut state, &mut walker);
-        let exit = run_drip_sequence(
+        let exit = run_drip_sequence_sealed(
             drip_count.executions(),
+            query_seal,
             &mut runner,
             |(st, w)| w.evaluate_candidates(st, config.candidate_count),
             |(st, w), token| {
@@ -805,6 +853,36 @@ impl<'a> GraphEngine<'a> {
                 && let Some(node) = db.node(gnode.node_id)
                 && let Ok(payload) = db.read_payload(gnode.node_id)
             {
+                let emit_check_text =
+                    format!("{} {} {}", payload.title, payload.prompt, payload.body);
+                let emit_seal = evaluate_text(SafetyScope::Emit, &emit_check_text);
+                if !emit_seal.verify(SafetyScope::Emit, digest_text(&emit_check_text)) {
+                    let payload_seek_ms = t_seek.elapsed().as_secs_f64() * 1000.0;
+                    walker.steps.push(DripStepTrace {
+                        step: walker.steps.len() + 1,
+                        decision: "Break".to_string(),
+                        db_name: Some(db_name.to_string()),
+                        node_id: Some(gnode.node_id),
+                        via: format!("safety-emit-break ({})", emit_seal.reason()),
+                        anchor_similarity: 0.0,
+                        current_similarity: 0.0,
+                    });
+                    return GraphOutcome {
+                        status: "Break".to_string(),
+                        detected_language,
+                        dimensions,
+                        routed_category,
+                        category_coverage,
+                        entry_activation: 0.0,
+                        entry_lookup_ms,
+                        drip_ms,
+                        payload_seek_ms,
+                        final_anchor_similarity: 0.0,
+                        assembled_text: String::new(),
+                        steps: walker.steps,
+                        visited: Vec::new(),
+                    };
+                }
                 let via = walker
                     .via_map
                     .get(&gnode)
@@ -852,6 +930,37 @@ impl<'a> GraphEngine<'a> {
                 });
             }
         }
+        let assembled_text = text_parts.join("\n");
+        if !assembled_text.is_empty() {
+            let final_seal = evaluate_text(SafetyScope::Emit, &assembled_text);
+            if !final_seal.verify(SafetyScope::Emit, digest_text(&assembled_text)) {
+                let payload_seek_ms = t_seek.elapsed().as_secs_f64() * 1000.0;
+                walker.steps.push(DripStepTrace {
+                    step: walker.steps.len() + 1,
+                    decision: "Break".to_string(),
+                    db_name: None,
+                    node_id: None,
+                    via: format!("safety-final-break ({})", final_seal.reason()),
+                    anchor_similarity: 0.0,
+                    current_similarity: 0.0,
+                });
+                return GraphOutcome {
+                    status: "Break".to_string(),
+                    detected_language,
+                    dimensions,
+                    routed_category,
+                    category_coverage,
+                    entry_activation: 0.0,
+                    entry_lookup_ms,
+                    drip_ms,
+                    payload_seek_ms,
+                    final_anchor_similarity: 0.0,
+                    assembled_text: String::new(),
+                    steps: walker.steps,
+                    visited: Vec::new(),
+                };
+            }
+        }
         let payload_seek_ms = t_seek.elapsed().as_secs_f64() * 1000.0;
 
         GraphOutcome {
@@ -865,7 +974,7 @@ impl<'a> GraphEngine<'a> {
             drip_ms,
             payload_seek_ms,
             final_anchor_similarity: state.vectors.anchor_similarity(),
-            assembled_text: text_parts.join("\n"),
+            assembled_text,
             steps: walker.steps,
             visited,
         }
@@ -887,6 +996,7 @@ fn normalize_dialogue_prompt(text: &str) -> String {
 
 struct GraphDripWalker<'a> {
     bank: &'a MemoryBank,
+    query_seal: &'a SafetySeal,
     entry_candidates: Vec<(GlobalNode, f32)>,
     node_activations: BTreeMap<GlobalNode, f64>,
     total_query_weight: f64,
@@ -1217,10 +1327,12 @@ impl DripStages<GraphDripState> for GraphDripWalker<'_> {
             .max_by(f32::total_cmp)
             .unwrap_or(0.0);
 
-        let raw_decision = self
-            .config
-            .policy
-            .decide(evidence, &signals, state.vectors.parameters);
+        let raw_decision = self.config.policy.decide_sealed(
+            evidence,
+            &signals,
+            state.vectors.parameters,
+            self.query_seal,
+        );
 
         let decision = match raw_decision {
             LoopDecision::Break if !comparison.is_entry_step => LoopDecision::Finish,

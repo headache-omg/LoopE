@@ -2,10 +2,11 @@
 
 use std::borrow::Borrow;
 
-use crate::core::{SequenceExit, run_drip_sequence};
+use crate::core::{SequenceExit, run_drip_sequence_sealed};
 use crate::drip::DripStages;
 use crate::knowledge::{KnowledgeDb, LanguageCategoryDb, cosine_similarity, normalize_f32};
 use crate::parameters::{GPar, JudgmentParameters, LPar};
+use crate::safety::{SafetyScope, digest_tokens, evaluate_tokens};
 
 pub struct DripContext<'a, Selection, Record> {
     pub tokens: &'a [u32],
@@ -142,9 +143,15 @@ where
             gyro: judgment.gyro,
         };
 
+        let seal = evaluate_tokens(SafetyScope::CoreExecution, tokens);
+        if !seal.verify(SafetyScope::CoreExecution, digest_tokens(tokens)) {
+            return Ok(InferenceOutcome::Break);
+        }
+
         Ok(
-            match run_drip_sequence(
+            match run_drip_sequence_sealed(
                 drip_count.executions(),
+                &seal,
                 &mut (),
                 |()| self.drip.evaluate_candidates(&context, candidate_count),
                 |(), _| {},
@@ -159,7 +166,7 @@ where
         )
     }
 
-    /// 1回の推論サイクル内で `Emit(u32)` により複数トークンを段階的に確定させ、
+    /// 1回の推論サイクル内で `Emit(u32)` により複数トークンを段階的に確定させながら、
     /// `Finish` または `Return(u32)` で発話全体を完了する。
     pub fn run_sequence<Output>(
         &mut self,
@@ -196,10 +203,15 @@ where
             record: &record,
             gyro: judgment.gyro,
         };
+        let seal = evaluate_tokens(SafetyScope::CoreExecution, tokens);
+        if !seal.verify(SafetyScope::CoreExecution, digest_tokens(tokens)) {
+            return Ok(InferenceOutcome::Break);
+        }
 
         Ok(
-            match run_drip_sequence(
+            match run_drip_sequence_sealed(
                 drip_count.executions(),
+                &seal,
                 &mut (),
                 |()| self.drip.evaluate_candidates(&context, candidate_count),
                 |(), _| {},

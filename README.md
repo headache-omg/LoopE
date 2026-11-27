@@ -5,6 +5,10 @@ LoopE（Loop Elevation）は、Attention-Drip による条件付き反復を中�
 ## コア設計
 
 - **性能規格は次元数 `D`**: アセット数で次元を連結せず、全マウント DB で共通の表現解像度 `D`（既定 `256D`、任意の正整数、`f32` 非量子化）を使用します。
+- **256段フェイルクローズ構造安全ゲート（`src/safety.rs`）**:
+  - すべての推論（`LoopE` / `Inference` / `GraphEngine`）、出力確定（`Emit`）、追加記憶注入（`INJECT`）、および事前コンパイル経路で 256 段の直列検証パイプラインを完走し、改ざん不能な `SafetySeal` を要求します。
+  - 成人向け・NSFW 創作／雑談（合意のある表現）、防御・教育目的のセキュリティ解説、ゲーム・料理・開発の日常表現は誤爆せず通過させつつ、人為的なサイバー攻撃・マルウェア・物理危害・詐欺・難読化回避を遮断します。
+  - 256 段のうち 1 段でも欠損・スキップ・改ざんされた場合はフェイルクローズ原則により全モジュールが沈黙（`Break`）します。
 - **複数 `.loope` マウント（既存記憶DB ＋ 追加記憶DB）**:
   - **既存記憶DB（`PreLearning`）**: `.jsqnl` などから事前コンパイルした読み取り専用の `LOOPEB03` ファイル群（`LOOPEB02` 後方互換）。起動時は 128B ヘッダと軽量ピボット表のみを読み、ノード・ベクトル・カテゴリ重心・エッジ・索引・ペイロードをすべてオンデマンド参照します。
   - **2階層カテゴリパーティション & ICF 先行ルーティング**: コンパイル時に大分類・小分類ごとの厳密な連続領域 `[node_start, node_end)` へ物理配置し、推論時は逆カテゴリ頻度（ICF）とカテゴリ重心で対象パーティションを絞り込みます。未知語や内容語不一致はノード探索前に即座に `Break` します。
@@ -80,4 +84,5 @@ cargo run --release --bin loope-gui -- --port 8787 \
 | [`src/inference.rs`](src/inference.rs) | `DripVectorState`（固定 `anchor_vector`＋可変 `current_vector`）・`Inference` |
 | [`src/compiler.rs`](src/compiler.rs) | `LOOPEB03` コンパイラ（2階層カテゴリパーティション・ICF索引）・オンデマンド `BinaryGraphDb`・複数マウント `MemoryBank`・`BinaryPreLearner`・`OverlayPostLearner` |
 | [`src/graph_engine.rs`](src/graph_engine.rs) | 2階層 ICF ルーティング & 非 Top-K 複数DB横断推論エンジン `GraphEngine` |
+| [`src/safety.rs`](src/safety.rs) | 256段フェイルクローズ構造安全ゲート（`SafetySeal`・難読化解除・多軸攻撃検知・誤爆防止シールド） |
 | [`src/teacher.rs`](src/teacher.rs) | 外部教師モデルとの反復校正（`CompilerProfile`）支援モジュール |
