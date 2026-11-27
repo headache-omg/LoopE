@@ -248,6 +248,7 @@ impl<'a> GraphEngine<'a> {
             weight: f64,
             is_title: bool,
             is_content: bool,
+            is_unigram_content: bool,
             db_hits: Vec<(usize, Vec<u32>)>,
         }
 
@@ -256,11 +257,11 @@ impl<'a> GraphEngine<'a> {
         let mut feature_hits: Vec<FeatureHit> = Vec::new();
         let mut cat_votes: BTreeMap<(usize, u32), f64> = BTreeMap::new();
         let mut cat_content_votes: BTreeMap<(usize, u32), f64> = BTreeMap::new();
-        let mut cat_content_hits: BTreeMap<(usize, u32), usize> = BTreeMap::new();
+        let mut cat_unigram_hits: BTreeMap<(usize, u32), usize> = BTreeMap::new();
         let mut major_votes: BTreeMap<(usize, u32), f64> = BTreeMap::new();
         let mut cat_title_hits: BTreeSet<(usize, u32)> = BTreeSet::new();
         let mut total_query_weight = 0.0_f64;
-        let mut total_content_terms = 0_usize;
+        let mut total_unigram_terms = 0_usize;
         let mut total_content_weight = 0.0_f64;
         let mut query_unigram_content: BTreeSet<u64> = BTreeSet::new();
 
@@ -326,6 +327,7 @@ impl<'a> GraphEngine<'a> {
                     weight: w,
                     is_title: is_major_title,
                     is_content: false,
+                    is_unigram_content: false,
                     db_hits,
                 });
             }
@@ -349,7 +351,8 @@ impl<'a> GraphEngine<'a> {
             let tag_scale = feature_tag_scale(*hash);
             let is_helper = is_japanese_query_helper_hash(*hash);
             let is_content = is_content_term_hash(*hash) && !is_helper;
-            if is_unigram_content_term_hash(*hash) && !is_helper {
+            let is_unigram_content = is_unigram_content_term_hash(*hash) && !is_helper;
+            if is_unigram_content {
                 query_unigram_content.insert(*hash);
             }
             if !db_hits.is_empty() {
@@ -372,8 +375,10 @@ impl<'a> GraphEngine<'a> {
                 all_query_weighted.push((*hash, w));
                 total_query_weight += w;
                 if is_content {
-                    total_content_terms += 1;
                     total_content_weight += w;
+                }
+                if is_unigram_content {
+                    total_unigram_terms += 1;
                 }
 
                 if use_category_routing {
@@ -396,7 +401,9 @@ impl<'a> GraphEngine<'a> {
                                             *cat_content_votes
                                                 .entry((*db_idx, cat_id))
                                                 .or_default() += w;
-                                            *cat_content_hits
+                                        }
+                                        if is_unigram_content {
+                                            *cat_unigram_hits
                                                 .entry((*db_idx, cat_id))
                                                 .or_default() += 1;
                                         }
@@ -410,6 +417,7 @@ impl<'a> GraphEngine<'a> {
                     weight: w,
                     is_title: false,
                     is_content,
+                    is_unigram_content,
                     db_hits,
                 });
             } else {
@@ -424,8 +432,10 @@ impl<'a> GraphEngine<'a> {
                 all_query_weighted.push((*hash, w));
                 total_query_weight += w;
                 if is_content {
-                    total_content_terms += 1;
                     total_content_weight += w;
+                }
+                if is_unigram_content {
+                    total_unigram_terms += 1;
                 }
             }
         }
@@ -500,7 +510,7 @@ impl<'a> GraphEngine<'a> {
                 } else {
                     0.0
                 };
-                let best_content_hits = cat_content_hits
+                let best_content_hits = cat_unigram_hits
                     .get(&(best_db, best_cat))
                     .copied()
                     .unwrap_or(0);
@@ -516,10 +526,10 @@ impl<'a> GraphEngine<'a> {
                 };
                 let single_term_collision_break = total_categories >= 4
                     && !cat_title_hits.contains(&(best_db, best_cat))
-                    && ((total_content_terms >= 3
+                    && ((total_unigram_terms >= 3
                         && best_content_hits <= 1
                         && best_content_cov < 0.35)
-                        || (total_content_terms == 2
+                        || (total_unigram_terms == 2
                             && best_content_hits <= 1
                             && best_content_cov < 0.60));
 
@@ -546,7 +556,7 @@ impl<'a> GraphEngine<'a> {
                             node_id: None,
                             via: if single_term_collision_break {
                                 format!(
-                                    "category-gate-break (content_hits={best_content_hits}/{total_content_terms}, content_cov={best_content_cov:.3})"
+                                    "category-gate-break (content_hits={best_content_hits}/{total_unigram_terms}, content_cov={best_content_cov:.3})"
                                 )
                             } else {
                                 format!(
@@ -579,7 +589,7 @@ impl<'a> GraphEngine<'a> {
 
         // 第2段: 選択されたカテゴリパーティション範囲 [node_start, node_end) 内だけでノード活性化
         let mut node_activations: BTreeMap<GlobalNode, f64> = BTreeMap::new();
-        let mut node_content_hits: BTreeMap<GlobalNode, usize> = BTreeMap::new();
+        let mut node_unigram_hits: BTreeMap<GlobalNode, usize> = BTreeMap::new();
         let mut node_content_weights: BTreeMap<GlobalNode, f64> = BTreeMap::new();
         let mut title_matched_nodes: BTreeSet<GlobalNode> = BTreeSet::new();
 
@@ -604,8 +614,10 @@ impl<'a> GraphEngine<'a> {
                             if hit.is_title {
                                 title_matched_nodes.insert(gnode);
                             }
+                            if hit.is_unigram_content {
+                                *node_unigram_hits.entry(gnode).or_default() += 1;
+                            }
                             if hit.is_content {
-                                *node_content_hits.entry(gnode).or_default() += 1;
                                 *node_content_weights.entry(gnode).or_default() += hit.weight;
                             }
                             *node_activations.entry(gnode).or_default() += hit.weight;
@@ -620,8 +632,10 @@ impl<'a> GraphEngine<'a> {
                         if hit.is_title {
                             title_matched_nodes.insert(gnode);
                         }
+                        if hit.is_unigram_content {
+                            *node_unigram_hits.entry(gnode).or_default() += 1;
+                        }
                         if hit.is_content {
-                            *node_content_hits.entry(gnode).or_default() += 1;
                             *node_content_weights.entry(gnode).or_default() += hit.weight;
                         }
                         *node_activations.entry(gnode).or_default() += hit.weight;
@@ -646,13 +660,13 @@ impl<'a> GraphEngine<'a> {
             };
             // ノード単体の内容語一致ガード: 同一カテゴリ内の別ノード同士で語が揃っても、
             // 最終ノード単体で複数内容語のうち1語しか一致しない場合（例: 「日本の首都」→「ニュージーランドの首都」、
-            // 「How to fly to Mars?」→「Elon Musk Neuralink」）を弾く
+            // 「mars rover」→「Mars atmosphere」）を弾く（TAG_BIGRAM による語数水増しを除外した単一内容語数で判定）
             if total_categories >= 4
                 && role != MountRole::Overlay
                 && !title_matched_nodes.contains(&gnode)
-                && total_content_terms >= 2
+                && total_unigram_terms >= 2
             {
-                let n_hits = node_content_hits.get(&gnode).copied().unwrap_or(0);
+                let n_hits = node_unigram_hits.get(&gnode).copied().unwrap_or(0);
                 let n_cov = if total_content_weight > 0.0 {
                     (node_content_weights.get(&gnode).copied().unwrap_or(0.0)
                         / total_content_weight)
@@ -660,8 +674,8 @@ impl<'a> GraphEngine<'a> {
                 } else {
                     norm_act
                 };
-                if (total_content_terms == 2 && n_hits <= 1)
-                    || (total_content_terms >= 3 && n_hits <= 1 && n_cov < 0.40)
+                if (total_unigram_terms == 2 && n_hits <= 1)
+                    || (total_unigram_terms >= 3 && n_hits <= 1 && n_cov < 0.40)
                 {
                     continue;
                 }
@@ -699,7 +713,7 @@ impl<'a> GraphEngine<'a> {
         // 長文問題や無関係相談の端っこに1語だけ混ざったノードへ誤爆するのを防ぐ。
         // 上位候補のみオンデマンド遅延シーク（最大64件）してタイトル内容語に対する被覆率を検査する。
         let filtered_entries: Vec<(GlobalNode, f32, f32)> = if total_categories >= 4
-            && total_content_terms <= 1
+            && total_unigram_terms <= 1
         {
             let mut kept = Vec::new();
             let mut best_kept_combined: Option<f32> = None;
@@ -721,7 +735,7 @@ impl<'a> GraphEngine<'a> {
                     continue;
                 }
                 // 機能語のみ（例: "no"）はタイトル完全一致以外を拒否
-                if total_content_terms == 0 {
+                if total_unigram_terms == 0 {
                     continue;
                 }
                 let Ok(payload) = db.read_payload(gnode.node_id) else {
@@ -819,7 +833,7 @@ impl<'a> GraphEngine<'a> {
             drip_count.executions(),
             query_seal,
             &mut runner,
-            |(st, w)| w.evaluate_candidates(st, config.candidate_count),
+            |(st, w)| w.evaluate_candidates(st, config.candidate_count.max(1)),
             |(st, w), token| {
                 if let Some(&gnode) = w.token_to_node.get(token as usize) {
                     st.emitted_nodes.push(gnode);
@@ -1048,6 +1062,13 @@ impl DripStages<GraphDripState> for GraphDripWalker<'_> {
     type Comparison = WalkComparison;
 
     fn compare(&mut self, state: &GraphDripState) -> Self::Comparison {
+        if state.emitted_nodes.len() >= self.config.max_hops {
+            return WalkComparison {
+                is_entry_step: state.emitted_nodes.is_empty(),
+                candidates: Vec::new(),
+            };
+        }
+
         if state.emitted_nodes.is_empty() {
             let entry_list = self.entry_candidates.clone();
             let mut candidates = Vec::with_capacity(entry_list.len());
@@ -1075,13 +1096,6 @@ impl DripStages<GraphDripState> for GraphDripWalker<'_> {
             return WalkComparison {
                 is_entry_step: true,
                 candidates,
-            };
-        }
-
-        if state.emitted_nodes.len() >= self.config.max_hops {
-            return WalkComparison {
-                is_entry_step: false,
-                candidates: Vec::new(),
             };
         }
 

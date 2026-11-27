@@ -190,7 +190,7 @@ pub fn supervise_sources_to_jsqnl(
             scope.spawn(move || {
                 loop {
                     let next_item = {
-                        let mut guard = queue.lock().expect("queue lock");
+                        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
                         guard.next()
                     };
                     let Some(item) = next_item else {
@@ -222,11 +222,11 @@ pub fn supervise_sources_to_jsqnl(
                                 quality: label.quality.clamp(1, 5),
                             };
                             if let Ok(line) = serde_json::to_string(&row) {
-                                let mut w = writer.lock().expect("writer lock");
+                                let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
                                 let _ = writeln!(w, "{line}");
                                 let _ = w.flush();
                             }
-                            let mut st = stats.lock().expect("stats lock");
+                            let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
                             st.0 += 1;
                             let done = st.0;
                             if done.is_multiple_of(10) {
@@ -241,7 +241,7 @@ pub fn supervise_sources_to_jsqnl(
                                 "[loope-supervise] worker={worker_id} item {} failed: {err}",
                                 item.external_id
                             );
-                            let mut st = stats.lock().expect("stats lock");
+                            let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
                             st.1 += 1;
                         }
                     }
@@ -250,7 +250,7 @@ pub fn supervise_sources_to_jsqnl(
         }
     });
 
-    let (newly_supervised, failed) = *stats.lock().expect("stats lock");
+    let (newly_supervised, failed) = *stats.lock().unwrap_or_else(|e| e.into_inner());
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let avg_ms_per_item = if newly_supervised > 0 {
         elapsed_ms / newly_supervised as f64
@@ -694,10 +694,14 @@ pub fn apply_teacher_patch(profile: &mut CompilerProfile, patch: &TeacherPatch) 
                 .insert(key, em.delta.clamp(-4_000, 5_000));
         }
     }
-    profile.hyperparams.neighbor_smooth_scale += patch.neighbor_smooth_delta.clamp(-0.08, 0.08);
-    profile.hyperparams.concept_alias_scale += patch.concept_alias_scale_delta.clamp(-0.15, 0.15);
-    profile.hyperparams.title_term_boost += patch.title_term_boost_delta.clamp(-2.0, 2.0);
-    profile.hyperparams.max_text_df_ratio += patch.max_text_df_ratio_delta.clamp(-0.05, 0.05);
+    let clean_delta = |d: f64, lo: f64, hi: f64| if d.is_finite() { d.clamp(lo, hi) } else { 0.0 };
+    profile.hyperparams.neighbor_smooth_scale +=
+        clean_delta(patch.neighbor_smooth_delta, -0.08, 0.08);
+    profile.hyperparams.concept_alias_scale +=
+        clean_delta(patch.concept_alias_scale_delta, -0.15, 0.15);
+    profile.hyperparams.title_term_boost += clean_delta(patch.title_term_boost_delta, -2.0, 2.0);
+    profile.hyperparams.max_text_df_ratio +=
+        clean_delta(patch.max_text_df_ratio_delta, -0.05, 0.05);
     profile.sanitize();
 }
 
@@ -1196,19 +1200,40 @@ fn evaluate_round(
 }
 
 fn merge_patch(dst: &mut TeacherPatch, src: TeacherPatch) {
+    let add_delta = |cur: f64, inc: f64, lo: f64, hi: f64| {
+        let base = if cur.is_finite() { cur } else { 0.0 };
+        let step = if inc.is_finite() { inc } else { 0.0 };
+        (base + step).clamp(lo, hi)
+    };
     dst.add_concept_rules.extend(src.add_concept_rules);
     dst.add_stop_terms.extend(src.add_stop_terms);
     dst.term_weights.extend(src.term_weights);
     dst.add_noise_phrases.extend(src.add_noise_phrases);
     dst.add_emotion_markers.extend(src.add_emotion_markers);
-    dst.neighbor_smooth_delta =
-        (dst.neighbor_smooth_delta + src.neighbor_smooth_delta).clamp(-0.08, 0.08);
-    dst.concept_alias_scale_delta =
-        (dst.concept_alias_scale_delta + src.concept_alias_scale_delta).clamp(-0.15, 0.15);
-    dst.title_term_boost_delta =
-        (dst.title_term_boost_delta + src.title_term_boost_delta).clamp(-2.0, 2.0);
-    dst.max_text_df_ratio_delta =
-        (dst.max_text_df_ratio_delta + src.max_text_df_ratio_delta).clamp(-0.05, 0.05);
+    dst.neighbor_smooth_delta = add_delta(
+        dst.neighbor_smooth_delta,
+        src.neighbor_smooth_delta,
+        -0.08,
+        0.08,
+    );
+    dst.concept_alias_scale_delta = add_delta(
+        dst.concept_alias_scale_delta,
+        src.concept_alias_scale_delta,
+        -0.15,
+        0.15,
+    );
+    dst.title_term_boost_delta = add_delta(
+        dst.title_term_boost_delta,
+        src.title_term_boost_delta,
+        -2.0,
+        2.0,
+    );
+    dst.max_text_df_ratio_delta = add_delta(
+        dst.max_text_df_ratio_delta,
+        src.max_text_df_ratio_delta,
+        -0.05,
+        0.05,
+    );
 }
 
 fn architect_batch(

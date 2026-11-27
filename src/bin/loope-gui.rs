@@ -137,11 +137,11 @@ fn mount_bank(
     })
 }
 
-fn build_demo_state(dimensions: usize) -> AppState {
+fn build_demo_state(dimensions: usize) -> Result<AppState, String> {
     let t0 = Instant::now();
-    let mut bank = MemoryBank::with_dimensions(dimensions).expect("valid demo dimensions");
+    let mut bank = MemoryBank::with_dimensions(dimensions).map_err(|e| e.to_string())?;
     bank.mount_overlay_memory("overlay")
-        .expect("mount demo overlay");
+        .map_err(|e| e.to_string())?;
     let mut post = OverlayPostLearner::default();
     let _ = post.post_learn(
         &mut bank,
@@ -165,11 +165,11 @@ fn build_demo_state(dimensions: usize) -> AppState {
             cross_links: Vec::new(),
         },
     );
-    AppState {
+    Ok(AppState {
         bank,
         mount_ms: t0.elapsed().as_secs_f64() * 1000.0,
         demo_mode: true,
-    }
+    })
 }
 
 fn status_from_state(state: &AppState) -> StatusResponse {
@@ -228,7 +228,9 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
         if let Some((name, val)) = line.split_once(':')
             && name.trim().eq_ignore_ascii_case("content-length")
         {
-            content_length = val.trim().parse().unwrap_or(0);
+            content_length = val.trim().parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+            })?;
         }
     }
     if content_length > MAX_HTTP_BYTES {
@@ -244,7 +246,10 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> 
         let to_read = remaining.min(chunk.len());
         let n = stream.read(&mut chunk[..to_read])?;
         if n == 0 {
-            break;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP request body",
+            ));
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -478,7 +483,7 @@ fn parse_cli() -> Result<CliConfig, String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_cli()?;
     let initial_state = if cli.base_paths.is_empty() && cli.overlay_path.is_empty() {
-        build_demo_state(cli.dimensions.unwrap_or(DEFAULT_DIMENSIONS))
+        build_demo_state(cli.dimensions.unwrap_or(DEFAULT_DIMENSIONS))?
     } else {
         mount_bank(cli.dimensions, &cli.base_paths, &cli.overlay_path)?
     };
@@ -515,7 +520,7 @@ mod tests {
 
     #[test]
     fn demo_bank_queries_and_live_injects_into_overlay() {
-        let mut state = build_demo_state(DEFAULT_DIMENSIONS);
+        let mut state = build_demo_state(DEFAULT_DIMENSIONS).unwrap();
         let res = execute_query(
             &state.bank,
             &QueryRequest {

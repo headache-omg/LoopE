@@ -130,7 +130,7 @@
       <div class="brand">
         <span class="brand-dot"></span>
         <span>LoopE Studio</span>
-        <span class="pill info" id="dimPill">LOOPEB02 · f32</span>
+        <span class="pill info" id="dimPill">LOOPEB03 · f32</span>
       </div>
       <div class="status-strip" id="headerStatus">Loading...</div>
     </header>
@@ -293,7 +293,8 @@
         .replaceAll("&", "&amp;")
         .replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;");
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#39;");
     }
 
     async function fetchStatus() {
@@ -318,8 +319,8 @@
         .filter((d) => d.role === "base" && d.path)
         .map((d) => `${d.lang}:${d.name}=${d.path}`);
       const ov = data.dbs.find((d) => d.role === "overlay" && d.path);
-      if (baseList.length) document.getElementById("basePaths").value = baseList.join("\n");
-      if (ov) document.getElementById("overlayPath").value = ov.path;
+      document.getElementById("basePaths").value = baseList.join("\n");
+      document.getElementById("overlayPath").value = ov ? ov.path : "";
 
       document.getElementById("mountedList").innerHTML = data.dbs.map((d) => `
         <div class="item-box">
@@ -420,6 +421,10 @@
       if (!query) return;
       const btn = document.getElementById("runBtn");
       btn.disabled = true;
+      const rawHops = document.getElementById("hopsInput").value.trim();
+      const rawRadius = document.getElementById("radiusInput").value.trim();
+      const parsedHops = rawHops === "" ? NaN : Number(rawHops);
+      const parsedRadius = rawRadius === "" ? NaN : Number(rawRadius);
       const payload = {
         query,
         emotion_milli: Number(eparRange.value),
@@ -428,8 +433,8 @@
         min_similarity_threshold: Number(threshRange.value),
         max_anchor_weight: 0.75,
         style_weight: 0.25,
-        max_hops: Number(document.getElementById("hopsInput").value) || 4,
-        locality_radius: Number(document.getElementById("radiusInput").value) || 2,
+        max_hops: Number.isFinite(parsedHops) ? Math.max(1, Math.trunc(parsedHops)) : 4,
+        locality_radius: Number.isFinite(parsedRadius) ? Math.max(0, Math.trunc(parsedRadius)) : 2,
       };
       try {
         const res = await fetch("/api/query", {

@@ -855,5 +855,139 @@ fn corrupted_loope_header_returns_error_without_panicking_or_oom() {
 
     let err = BinaryGraphDb::open(&bad_path).err().expect("must reject");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Header claiming huge node_count inside a tiny 128-byte file must also be rejected immediately
+    let mut spoofed = vec![0_u8; 128];
+    spoofed[0..8].copy_from_slice(b"LOOPEB03");
+    spoofed[8..12].copy_from_slice(&3_u32.to_le_bytes());
+    spoofed[12..16].copy_from_slice(&256_u32.to_le_bytes());
+    spoofed[16..20].copy_from_slice(&1_000_000_u32.to_le_bytes());
+    spoofed[40..48].copy_from_slice(&128_u64.to_le_bytes());
+    fs::write(&bad_path, &spoofed).unwrap();
+    assert_eq!(
+        BinaryGraphDb::open(&bad_path).err().unwrap().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        BinaryGraphDb::open_editable(&bad_path)
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(BinaryGraphDb::create_empty(100_000).is_err());
+    assert!(MemoryBank::with_dimensions(100_000).is_err());
+
     fs::remove_file(&bad_path).unwrap();
+}
+
+#[test]
+fn two_word_ascii_query_bigram_does_not_bypass_unigram_entity_guard_and_nan_hyperparams_sanitize() {
+    use loope::compiler::CompilerProfile;
+    use loope::teacher::{TeacherPatch, apply_teacher_patch};
+
+    // NaN / Infinity in TeacherPatch or CompilerProfile must sanitize to finite bounds
+    let mut profile = CompilerProfile::default();
+    profile.hyperparams.title_term_boost = f64::NAN;
+    profile.hyperparams.max_text_df_ratio = f64::INFINITY;
+    apply_teacher_patch(
+        &mut profile,
+        &TeacherPatch {
+            neighbor_smooth_delta: f64::NAN,
+            concept_alias_scale_delta: f64::NEG_INFINITY,
+            title_term_boost_delta: f64::NAN,
+            max_text_df_ratio_delta: f64::NAN,
+            ..TeacherPatch::default()
+        },
+    );
+    assert!(profile.hyperparams.title_term_boost.is_finite());
+    assert!(profile.hyperparams.max_text_df_ratio.is_finite());
+    assert!(profile.hyperparams.neighbor_smooth_scale.is_finite());
+    assert!(profile.hyperparams.concept_alias_scale.is_finite());
+
+    // 4+ categories where "mars" has higher ICF than "rover", and "mars" alone appears in a node
+    let items = vec![
+        SourceItem {
+            external_id: 1,
+            kind: NodeKind::Concept,
+            title: "Mars atmosphere".into(),
+            body: "Mars has a thin carbon dioxide atmosphere.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:space/planets".into()],
+            link_keys: Vec::new(),
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 2,
+            kind: NodeKind::Concept,
+            title: "Lunar rover".into(),
+            body: "A rover built to explore the surface.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:space/planets".into()],
+            link_keys: Vec::new(),
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 3,
+            kind: NodeKind::Concept,
+            title: "Ocean rover".into(),
+            body: "An underwater rover for deep sea exploration.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:ocean/tech".into()],
+            link_keys: Vec::new(),
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 4,
+            kind: NodeKind::Concept,
+            title: "Arctic rover".into(),
+            body: "An autonomous rover for polar ice research.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:polar/tech".into()],
+            link_keys: Vec::new(),
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 5,
+            kind: NodeKind::Concept,
+            title: "Classical guitar".into(),
+            body: "Acoustic musical instrument with nylon strings.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:music/instruments".into()],
+            link_keys: Vec::new(),
+            sequence_group: None,
+        },
+    ];
+
+    let db_path = temp_path("bigram-unigram-guard", "loope");
+    compile_items_to_binary(items, &db_path, CompileOptions::default()).unwrap();
+
+    let mut bank = MemoryBank::default();
+    bank.mount_base_file_with_lang("en", &db_path, MountLang::En)
+        .unwrap();
+    let engine = GraphEngine::new(&bank);
+    let lpar: LPar = "6".parse().unwrap();
+    let params = make_parameters(3_000, 7.5).unwrap();
+
+    // Neither node 1 ("Mars atmosphere") nor node 2 ("Lunar rover") has BOTH "mars" and "rover";
+    // TAG_BIGRAM must not inflate total_unigram_terms from 2 to 3 and let a 1-word partial match slip through.
+    let res = engine.run("mars rover", &lpar, params, GraphQueryConfig::default());
+    assert_eq!(res.status, "Break");
+    assert!(res.visited.is_empty());
+
+    // Edge case: max_hops = 0 must Break cleanly with 0 visited nodes
+    let zero_hops = engine.run(
+        "Classical guitar",
+        &lpar,
+        params,
+        GraphQueryConfig {
+            max_hops: 0,
+            candidate_count: 0,
+            ..GraphQueryConfig::default()
+        },
+    );
+    assert_eq!(zero_hops.status, "Break");
+    assert!(zero_hops.visited.is_empty());
+
+    fs::remove_file(&db_path).unwrap();
 }

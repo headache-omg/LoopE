@@ -950,14 +950,21 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let t_open = Instant::now();
     let mut bank = MemoryBank::default();
     for (idx, spec) in base_paths.iter().enumerate() {
-        let (explicit_lang, path_str) = match spec.split_once(':') {
+        let trimmed = spec.trim();
+        let (explicit_lang, without_lang) = match trimmed.split_once(':') {
             Some((tag, rest)) if MountLang::parse_tag(tag).is_some() => {
-                (MountLang::parse_tag(tag), rest)
+                (MountLang::parse_tag(tag), rest.trim())
             }
-            _ => (None, spec.as_str()),
+            _ => (None, trimmed),
+        };
+        let (name, path_str) = match without_lang.split_once('=') {
+            Some((n, p)) if !n.trim().is_empty() => (n.trim().to_string(), p.trim()),
+            _ => (
+                db_display_name(Path::new(without_lang), &format!("base-{idx}")),
+                without_lang,
+            ),
         };
         let path = Path::new(path_str);
-        let name = db_display_name(path, &format!("base-{idx}"));
         let lang = explicit_lang.unwrap_or_else(|| infer_lang_from_name(&name));
         bank.mount_base_file_with_lang(name, path, lang)?;
     }
@@ -968,7 +975,13 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mount_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
-    let emotion_milli = (epar_val.clamp(0.0, 10.0) * 1000.0).round() as u16;
+    if !epar_val.is_finite() || !(0.0..=10.0).contains(&epar_val) {
+        return Err(format!("--epar must be in 0.0..=10.0, got {epar_val}").into());
+    }
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(format!("--threshold must be in 0.0..=1.0, got {threshold}").into());
+    }
+    let emotion_milli = (epar_val * 1000.0).round() as u16;
     let params = make_parameters(emotion_milli, gpar_val)?;
     let lpar: LPar = lpar_str.parse()?;
     let config = GraphQueryConfig {

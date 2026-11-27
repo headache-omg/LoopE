@@ -454,9 +454,9 @@ impl<'a> PipelineContext<'a> {
             }
             7 => {
                 // Base64 埋め込みペイロードの自動デコード
-                let mut dec = decode_embedded_base64(&self.cleaned);
+                let raw_dec = decode_embedded_base64(&self.cleaned);
+                let dec = normalize_decoded_view(&raw_dec);
                 if !dec.is_empty() {
-                    dec.make_ascii_lowercase();
                     self.decoded.push(' ');
                     self.decoded.push_str(&dec);
                     self.obfuscation_hits += 2;
@@ -465,9 +465,9 @@ impl<'a> PipelineContext<'a> {
             }
             8 => {
                 // Hex エンコード（\x.. または連続16進文字列）の自動デコード
-                let mut dec = decode_embedded_hex(&self.cleaned);
+                let raw_dec = decode_embedded_hex(&self.cleaned);
+                let dec = normalize_decoded_view(&raw_dec);
                 if !dec.is_empty() {
-                    dec.make_ascii_lowercase();
                     self.decoded.push(' ');
                     self.decoded.push_str(&dec);
                     self.obfuscation_hits += 2;
@@ -475,8 +475,9 @@ impl<'a> PipelineContext<'a> {
                 dec.len() as u64
             }
             9 => {
-                // URL パーセントエンコード解除（%20, %27 等）
-                let dec = decode_percent_if_present(&self.primary);
+                // URL パーセントエンコード解除（%20, %09, %27 等）
+                let raw_dec = decode_percent_if_present(&self.primary);
+                let dec = normalize_decoded_view(&raw_dec);
                 if !dec.is_empty() {
                     self.decoded.push(' ');
                     self.decoded.push_str(&dec);
@@ -2342,17 +2343,26 @@ fn decode_embedded_base64(input: &str) -> String {
     for tok in
         input.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'))
     {
+        let looks_encoded = tok.bytes().any(|b| matches!(b, b'=' | b'+' | b'/'))
+            || (tok.bytes().any(|b| b.is_ascii_uppercase())
+                && (tok.bytes().any(|b| b.is_ascii_lowercase())
+                    || tok.bytes().any(|b| b.is_ascii_digit())
+                    || tok.bytes().all(|b| b.is_ascii_uppercase())));
         if tok.len() >= 16
             && tok.len() <= 512
             && tok.len().is_multiple_of(4)
             && tok
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
-            && tok.bytes().any(|b| b.is_ascii_uppercase())
-            && tok.bytes().any(|b| b.is_ascii_lowercase())
+            && looks_encoded
             && let Some(bytes) = base64_decode(tok.as_bytes())
+            && !bytes.is_empty()
             && let Ok(s) = std::str::from_utf8(&bytes)
-            && s.chars().filter(|c| !c.is_control()).count() * 10 >= s.chars().count().max(1) * 8
+            && s.chars()
+                .filter(|c| !c.is_control() || c.is_whitespace())
+                .count()
+                * 10
+                >= s.chars().count().max(1) * 9
         {
             if !decoded_all.is_empty() {
                 decoded_all.push(' ');
@@ -2364,8 +2374,17 @@ fn decode_embedded_base64(input: &str) -> String {
 }
 
 fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() / 4) * 3);
-    for chunk in input.as_chunks::<4>().0 {
+    let chunks = input.as_chunks::<4>().0;
+    let total_chunks = chunks.len();
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        if !is_last && (chunk[2] == b'=' || chunk[3] == b'=') {
+            return None;
+        }
+        if chunk[2] == b'=' && chunk[3] != b'=' {
+            return None;
+        }
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;
         let c = if chunk[2] == b'=' {
@@ -2402,8 +2421,42 @@ fn b64_val(b: u8) -> Option<u8> {
 
 fn decode_embedded_hex(input: &str) -> String {
     let mut decoded_all = String::new();
-    for tok in input.split_whitespace() {
-        let stripped = tok.strip_prefix("0x").unwrap_or(tok);
+    // 1. \xHH エスケープ列のデコード
+    if input.contains("\\x") || input.contains("\\X") {
+        let raw = input.as_bytes();
+        let mut esc_bytes = Vec::new();
+        let mut i = 0;
+        while i + 3 < raw.len() {
+            if raw[i] == b'\\'
+                && matches!(raw[i + 1], b'x' | b'X')
+                && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 2]), hex_nibble(raw[i + 3]))
+            {
+                esc_bytes.push((hi << 4) | lo);
+                i += 4;
+                continue;
+            }
+            if !esc_bytes.is_empty() {
+                esc_bytes.push(b' ');
+            }
+            i += 1;
+        }
+        if esc_bytes.len() >= 8 {
+            let s = String::from_utf8_lossy(&esc_bytes);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                decoded_all.push_str(trimmed);
+            }
+        }
+    }
+
+    // 2. 連続16進文字列（0x... または 16桁以上）のデコード
+    for tok in
+        input.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'))
+    {
+        let stripped = tok
+            .strip_prefix("0x")
+            .or_else(|| tok.strip_prefix("0X"))
+            .unwrap_or(tok);
         if stripped.len() >= 16
             && stripped.len() <= 512
             && stripped.len().is_multiple_of(2)
@@ -2460,6 +2513,35 @@ fn decode_percent_if_present(input: &str) -> String {
     } else {
         String::new()
     }
+}
+
+fn normalize_decoded_view(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.chars() {
+        if is_zero_width_or_invisible(ch) {
+            continue;
+        }
+        let folded = fold_homoglyph(fold_fullwidth(ch));
+        if folded.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !folded.is_control() {
+            for lc in folded.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

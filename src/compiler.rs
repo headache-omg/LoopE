@@ -1,4 +1,4 @@
-//! 機械ネイティブ・バイナリ（`LOOPEB02`）コンパイラ、オンデマンドDBローダー、
+//! 機械ネイティブ・バイナリ（`LOOPEB03` / `LOOPEB02` 互換）コンパイラ、オンデマンドDBローダー、
 //! および既存記憶DB（`PreLearning`）＋追加記憶DB（`PostLearning` / `INJECT`）の複数マウント基盤。
 //!
 //! 設計要点:
@@ -6,7 +6,7 @@
 //! 2. 入力（`.jsqnl` / `LOOPEF01` / `loope-article-vectors-v1` / `loope-dialogues-v1`）を
 //!    純粋 Rust でマルチスレッド・ストリーミング読み込み（Python・外部プロセス不要）。
 //! 3. 特徴・エンティティ関連グラフ構築 → 非同期ラベル伝播カテゴリ集約 → 物理近接並べ替え（Locality Ordering）
-//!    → 近傍平滑化付き `D` 次元 `f32` ベクトル算出 → 固定長バイナリ `LOOPEB02` 出力。
+//!    → 近傍平滑化付き `D` 次元 `f32` ベクトル算出 → 固定長バイナリ `LOOPEB03` 出力。
 //! 4. 読み取り専用の既存記憶DBはヘッダ（96B）と軽量ピボット表のみを RAM に置き、
 //!    ノード・ベクトル・エッジ・索引・ペイロードをすべてオンデマンド読み込みする（起動ほぼ 0ms・省メモリ）。
 //! 5. 動的追加（`INJECT` / `PostLearning`）は独立した書き込み可能な追加記憶DBへ反映し、
@@ -43,6 +43,19 @@ const BUCKET_RECORD_SIZE: usize = 20;
 const CATEGORY_RECORD_SIZE: usize = 28;
 const PIVOT_TARGET_COUNT: usize = 1024;
 const RAM_CATEGORY_CACHE_LIMIT: usize = 8_192;
+pub const MAX_DIMENSIONS: usize = 65_536;
+const MAX_NODE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CATEGORY_NAME_BYTES: usize = 65_536;
+
+fn validate_dimensions(dimensions: usize) -> io::Result<()> {
+    if dimensions == 0 || dimensions > MAX_DIMENSIONS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("dimensions must be in 1..={MAX_DIMENSIONS}, got {dimensions}"),
+        ));
+    }
+    Ok(())
+}
 
 const DF_TABLE_BITS: usize = 22;
 const DF_TABLE_SIZE: usize = 1 << DF_TABLE_BITS;
@@ -176,15 +189,31 @@ impl Default for CompileHyperparams {
 
 impl CompileHyperparams {
     pub fn clamp_safe(&mut self) {
-        self.title_term_boost = self.title_term_boost.clamp(4.0, 20.0);
-        self.title_bigram_boost = self.title_bigram_boost.clamp(4.0, 20.0);
-        self.title_shingle_boost = self.title_shingle_boost.clamp(1.0, 12.0);
-        self.title_len_decay = self.title_len_decay.clamp(0.05, 1.0);
-        self.neighbor_smooth_scale = self.neighbor_smooth_scale.clamp(0.0, 0.6);
-        self.entity_edge_weight = self.entity_edge_weight.clamp(1.0, 10.0);
-        self.dialogue_seq_weight = self.dialogue_seq_weight.clamp(1.0, 10.0);
-        self.max_text_df_ratio = self.max_text_df_ratio.clamp(0.05, 0.50);
-        self.concept_alias_scale = self.concept_alias_scale.clamp(0.2, 1.5);
+        let def = Self::default();
+        let clean = |v: f64, lo: f64, hi: f64, fallback: f64| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        self.title_term_boost = clean(self.title_term_boost, 4.0, 20.0, def.title_term_boost);
+        self.title_bigram_boost = clean(self.title_bigram_boost, 4.0, 20.0, def.title_bigram_boost);
+        self.title_shingle_boost =
+            clean(self.title_shingle_boost, 1.0, 12.0, def.title_shingle_boost);
+        self.title_len_decay = clean(self.title_len_decay, 0.05, 1.0, def.title_len_decay);
+        self.neighbor_smooth_scale = clean(
+            self.neighbor_smooth_scale,
+            0.0,
+            0.6,
+            def.neighbor_smooth_scale,
+        );
+        self.entity_edge_weight = clean(self.entity_edge_weight, 1.0, 10.0, def.entity_edge_weight);
+        self.dialogue_seq_weight =
+            clean(self.dialogue_seq_weight, 1.0, 10.0, def.dialogue_seq_weight);
+        self.max_text_df_ratio = clean(self.max_text_df_ratio, 0.05, 0.50, def.max_text_df_ratio);
+        self.concept_alias_scale =
+            clean(self.concept_alias_scale, 0.2, 1.5, def.concept_alias_scale);
         self.min_dialogue_body_chars = self.min_dialogue_body_chars.clamp(1, 20);
     }
 }
@@ -278,10 +307,13 @@ impl CompilerProfile {
             if canon.is_empty() {
                 continue;
             }
-            let entry = merged
-                .entry(canon)
-                .or_insert_with(|| (Vec::new(), rule.weight.clamp(6.0, 14.0)));
-            entry.1 = entry.1.max(rule.weight.clamp(6.0, 14.0));
+            let w = if rule.weight.is_finite() {
+                rule.weight.clamp(6.0, 14.0)
+            } else {
+                default_rule_weight()
+            };
+            let entry = merged.entry(canon).or_insert_with(|| (Vec::new(), w));
+            entry.1 = entry.1.max(w);
             for trig in rule.triggers {
                 let t = trig.trim();
                 if t.chars().count() >= 2 && !entry.0.iter().any(|e| e.eq_ignore_ascii_case(t)) {
@@ -387,6 +419,9 @@ impl CompiledProfile {
 
         let mut weight_multipliers = HashMap::new();
         for (term, &mult) in &prof.term_weights {
+            if !mult.is_finite() {
+                continue;
+            }
             let clamped = f64::from(mult.clamp(0.1, 4.0));
             for h in exact_term_hashes(term) {
                 weight_multipliers.insert(h, clamped);
@@ -469,7 +504,11 @@ impl CompiledProfile {
                 canonical: canon.to_string(),
                 canonical_entity_hash,
                 alias_features,
-                weight: f64::from(rule.weight.clamp(6.0, 14.0)),
+                weight: f64::from(if rule.weight.is_finite() {
+                    rule.weight.clamp(6.0, 14.0)
+                } else {
+                    default_rule_weight()
+                }),
                 trigger_lowers,
             });
         }
@@ -743,8 +782,11 @@ impl DiskBacking {
 
     fn read_bucket(&self, idx: usize) -> io::Result<IndexBucket> {
         let mut raw = [0_u8; BUCKET_RECORD_SIZE];
-        let offset = self.header.buckets_offset + (idx * BUCKET_RECORD_SIZE) as u64;
-        self.read_exact_at(offset, &mut raw)?;
+        let byte_off = (idx as u64)
+            .checked_mul(BUCKET_RECORD_SIZE as u64)
+            .and_then(|v| self.header.buckets_offset.checked_add(v))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bucket offset overflow"))?;
+        self.read_exact_at(byte_off, &mut raw)?;
         Ok(decode_bucket(&raw))
     }
 
@@ -785,7 +827,10 @@ impl DiskBacking {
                 std::cmp::Ordering::Equal => {
                     let len = usize::from(bucket.len);
                     let mut raw = vec![0_u8; len * 4];
-                    let offset = self.header.postings_offset + u64::from(bucket.start) * 4;
+                    let offset = self
+                        .header
+                        .postings_offset
+                        .checked_add(u64::from(bucket.start) * 4)?;
                     self.read_exact_at(offset, &mut raw).ok()?;
                     let postings = raw
                         .as_chunks::<4>()
@@ -817,7 +862,9 @@ impl DiskBacking {
             return Some(c);
         }
         let mut raw = [0_u8; CATEGORY_RECORD_SIZE];
-        let offset = self.header.categories_offset + (idx * CATEGORY_RECORD_SIZE) as u64;
+        let offset = (idx as u64)
+            .checked_mul(CATEGORY_RECORD_SIZE as u64)
+            .and_then(|v| self.header.categories_offset.checked_add(v))?;
         self.read_exact_at(offset, &mut raw).ok()?;
         Some(decode_category(&raw))
     }
@@ -828,7 +875,9 @@ impl DiskBacking {
         }
         let dim = self.header.dimensions;
         let mut raw = vec![0_u8; dim * 4];
-        let offset = self.header.category_vectors_offset + u64::from(cat_id) * (dim as u64) * 4;
+        let offset = u64::from(cat_id)
+            .checked_mul((dim as u64) * 4)
+            .and_then(|v| self.header.category_vectors_offset.checked_add(v))?;
         self.read_exact_at(offset, &mut raw).ok()?;
         let vec = raw
             .as_chunks::<4>()
@@ -841,15 +890,16 @@ impl DiskBacking {
 
     fn category_name(&self, cat_id: u32) -> Option<String> {
         let cat = self.category(cat_id)?;
-        if cat.name_len == 0 {
+        let name_len = cat.name_len as usize;
+        if name_len == 0 || name_len > MAX_CATEGORY_NAME_BYTES {
             return None;
         }
-        let mut raw = vec![0_u8; cat.name_len as usize];
-        self.read_exact_at(
-            self.header.category_names_offset + cat.name_offset,
-            &mut raw,
-        )
-        .ok()?;
+        let offset = self
+            .header
+            .category_names_offset
+            .checked_add(cat.name_offset)?;
+        let mut raw = vec![0_u8; name_len];
+        self.read_exact_at(offset, &mut raw).ok()?;
         String::from_utf8(raw).ok()
     }
 
@@ -876,7 +926,10 @@ impl DiskBacking {
             return None;
         }
         let mut raw = [0_u8; NODE_RECORD_SIZE];
-        let offset = self.header.nodes_offset + u64::from(node_id) * NODE_RECORD_SIZE as u64;
+        let offset = self
+            .header
+            .nodes_offset
+            .checked_add(u64::from(node_id) * NODE_RECORD_SIZE as u64)?;
         self.read_exact_at(offset, &mut raw).ok()?;
         Some(decode_node(&raw))
     }
@@ -887,7 +940,9 @@ impl DiskBacking {
         }
         let dim = self.header.dimensions;
         let mut raw = vec![0_u8; dim * 4];
-        let offset = self.header.vectors_offset + u64::from(node_id) * (dim as u64) * 4;
+        let offset = u64::from(node_id)
+            .checked_mul((dim as u64) * 4)
+            .and_then(|v| self.header.vectors_offset.checked_add(v))?;
         self.read_exact_at(offset, &mut raw).ok()?;
         let vec = raw
             .as_chunks::<4>()
@@ -907,8 +962,13 @@ impl DiskBacking {
             return Vec::new();
         }
         let mut raw = vec![0_u8; len * EDGE_RECORD_SIZE];
-        let offset =
-            self.header.edges_offset + u64::from(node.edge_start) * EDGE_RECORD_SIZE as u64;
+        let Some(offset) = self
+            .header
+            .edges_offset
+            .checked_add(u64::from(node.edge_start) * EDGE_RECORD_SIZE as u64)
+        else {
+            return Vec::new();
+        };
         if self.read_exact_at(offset, &mut raw).is_err() {
             return Vec::new();
         }
@@ -920,7 +980,6 @@ impl DiskBacking {
     }
 
     fn read_payload(&self, node_id: u32) -> io::Result<NodePayload> {
-        const MAX_NODE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
         let node = self.node(node_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("unknown node {node_id}"))
         })?;
@@ -975,7 +1034,7 @@ enum DbBacking {
     Memory(MemoryBacking),
 }
 
-/// `LOOPEB02` 形式の記憶DB。
+/// `LOOPEB03`（`LOOPEB02` 読み取り互換）形式の記憶DB。
 ///
 /// - `BinaryGraphDb::open` はオンデマンド・ディスク参照（読み取り専用の既存記憶DB向け、起動ほぼ0ms・超省メモリ）。
 /// - `BinaryGraphDb::create_empty` / `open_editable` は軽量な追記可能モード（追加記憶DB / `INJECT` 向け）。
@@ -1022,7 +1081,12 @@ impl BinaryGraphDb {
             let mut raw = [0_u8; BUCKET_RECORD_SIZE];
             let mut idx = 0_usize;
             while idx < header.bucket_count {
-                let offset = header.buckets_offset + (idx * BUCKET_RECORD_SIZE) as u64;
+                let offset = (idx as u64)
+                    .checked_mul(BUCKET_RECORD_SIZE as u64)
+                    .and_then(|v| header.buckets_offset.checked_add(v))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "bucket offset overflow")
+                    })?;
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(&mut raw)?;
                 let b = decode_bucket(&raw);
@@ -1061,12 +1125,7 @@ impl BinaryGraphDb {
 
     /// 空の書き込み可能な追加記憶DBを次元数 `D` で新規作成する。
     pub fn create_empty(dimensions: usize) -> io::Result<Self> {
-        if dimensions == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "dimensions must be positive",
-            ));
-        }
+        validate_dimensions(dimensions)?;
         Ok(Self {
             path: None,
             backing: DbBacking::Memory(MemoryBacking::empty(dimensions)),
@@ -1096,11 +1155,22 @@ impl BinaryGraphDb {
                 let edge_len = edges.len().min(u8::MAX as usize) as u8;
                 mem.edges.extend_from_slice(&edges[..usize::from(edge_len)]);
 
-                let mut payload_bytes = vec![0_u8; node.payload_len as usize];
-                d.read_exact_at(
-                    d.header.payloads_offset + node.payload_offset,
-                    &mut payload_bytes,
-                )?;
+                let payload_len = node.payload_len as usize;
+                if payload_len > MAX_NODE_PAYLOAD_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupted payload_len {payload_len} exceeds safety bound"),
+                    ));
+                }
+                let abs_payload_offset = d
+                    .header
+                    .payloads_offset
+                    .checked_add(node.payload_offset)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "payload offset overflow")
+                    })?;
+                let mut payload_bytes = vec![0_u8; payload_len];
+                d.read_exact_at(abs_payload_offset, &mut payload_bytes)?;
                 if let Ok(parsed) = serde_json::from_slice::<NodePayload>(&payload_bytes)
                     && !parsed.cross_links.is_empty()
                 {
@@ -1127,10 +1197,14 @@ impl BinaryGraphDb {
                 let bucket = d.read_bucket(b_idx)?;
                 let len = usize::from(bucket.len);
                 let mut raw = vec![0_u8; len * 4];
-                d.read_exact_at(
-                    d.header.postings_offset + u64::from(bucket.start) * 4,
-                    &mut raw,
-                )?;
+                let post_offset = d
+                    .header
+                    .postings_offset
+                    .checked_add(u64::from(bucket.start) * 4)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "postings offset overflow")
+                    })?;
+                d.read_exact_at(post_offset, &mut raw)?;
                 let list = raw
                     .as_chunks::<4>()
                     .0
@@ -1327,6 +1401,12 @@ impl BinaryGraphDb {
             ));
         };
 
+        if m.nodes.len() >= u32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "overlay DB reached maximum node count",
+            ));
+        }
         let new_id = m.nodes.len() as u32;
         let head_text = format!("{title} {prompt}");
         let combined = format!("{head_text} {body}");
@@ -1364,6 +1444,12 @@ impl BinaryGraphDb {
             cross_links: cross_links.clone(),
         };
         let payload_bytes = serde_json::to_vec(&payload)?;
+        if payload_bytes.len() > MAX_NODE_PAYLOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "injected payload exceeds maximum size",
+            ));
+        }
         let payload_len = payload_bytes.len() as u32;
         m.payloads.push(payload_bytes);
 
@@ -1431,7 +1517,7 @@ impl BinaryGraphDb {
         Ok(new_id)
     }
 
-    /// 書き込み可能な追加記憶DBを単一の `LOOPEB02` ファイルへアトミック保存する。
+    /// 書き込み可能な追加記憶DBを単一の `LOOPEB03` ファイルへアトミック保存する。
     pub fn save(&mut self, out_path: &Path) -> io::Result<()> {
         check_loope_extension(out_path)?;
         let DbBacking::Memory(m) = &self.backing else {
@@ -1635,12 +1721,7 @@ pub struct MemoryBank {
 
 impl MemoryBank {
     pub fn with_dimensions(dimensions: usize) -> io::Result<Self> {
-        if dimensions == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "dimensions must be positive",
-            ));
-        }
+        validate_dimensions(dimensions)?;
         Ok(Self {
             dimensions: Some(dimensions),
             base_dbs: Vec::new(),
@@ -1955,12 +2036,7 @@ impl StreamStager {
         options: CompileOptions,
         profile: Option<&CompilerProfile>,
     ) -> io::Result<Self> {
-        if options.dimensions == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "dimensions must be positive",
-            ));
-        }
+        validate_dimensions(options.dimensions)?;
         let payload_path = make_temp_path(out_path, "payloads");
         let file = File::create(&payload_path)?;
         Ok(Self {
@@ -4415,6 +4491,7 @@ fn make_temp_path(out_path: &Path, tag: &str) -> PathBuf {
 }
 
 fn read_and_parse_header(file: &mut File) -> io::Result<ParsedHeader> {
+    let file_len = file.metadata()?.len();
     let mut header = [0_u8; HEADER_SIZE_V2];
     file.read_exact(&mut header)?;
     let is_v3 = &header[0..8] == BINARY_MAGIC;
@@ -4433,7 +4510,7 @@ fn read_and_parse_header(file: &mut File) -> io::Result<ParsedHeader> {
         ));
     }
     let dimensions = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
-    if dimensions == 0 || dimensions > 65_536 {
+    if dimensions == 0 || dimensions > MAX_DIMENSIONS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid dimensions {dimensions} in LOOPE header"),
@@ -4460,7 +4537,7 @@ fn read_and_parse_header(file: &mut File) -> io::Result<ParsedHeader> {
         (0, 0, 0, 0, 0)
     };
 
-    Ok(ParsedHeader {
+    let parsed = ParsedHeader {
         version,
         dimensions,
         node_count: u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize,
@@ -4478,7 +4555,90 @@ fn read_and_parse_header(file: &mut File) -> io::Result<ParsedHeader> {
         categories_offset,
         category_vectors_offset,
         category_names_offset,
-    })
+    };
+
+    // 破損ファイルによる過大確保・境界外シークをヘッダ段階で一括検証
+    let check_section = |offset: u64, count: u64, elem_bytes: u64, label: &str| -> io::Result<()> {
+        let span = count.checked_mul(elem_bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupted {label} size overflow"),
+            )
+        })?;
+        let end = offset.checked_add(span).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupted {label} offset overflow"),
+            )
+        })?;
+        if end > file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupted {label} section exceeds file size ({end} > {file_len})"),
+            ));
+        }
+        Ok(())
+    };
+
+    let vec_elem = (parsed.dimensions as u64) * 4;
+    check_section(
+        parsed.nodes_offset,
+        parsed.node_count as u64,
+        NODE_RECORD_SIZE as u64,
+        "nodes",
+    )?;
+    check_section(
+        parsed.vectors_offset,
+        parsed.node_count as u64,
+        vec_elem,
+        "vectors",
+    )?;
+    check_section(
+        parsed.edges_offset,
+        parsed.edge_count as u64,
+        EDGE_RECORD_SIZE as u64,
+        "edges",
+    )?;
+    check_section(
+        parsed.buckets_offset,
+        parsed.bucket_count as u64,
+        BUCKET_RECORD_SIZE as u64,
+        "buckets",
+    )?;
+    check_section(
+        parsed.postings_offset,
+        parsed.posting_count as u64,
+        4,
+        "postings",
+    )?;
+    if parsed.payloads_offset > file_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupted payloads_offset exceeds file size",
+        ));
+    }
+    if is_v3 {
+        check_section(
+            parsed.categories_offset,
+            parsed.category_count as u64,
+            CATEGORY_RECORD_SIZE as u64,
+            "categories",
+        )?;
+        check_section(
+            parsed.category_vectors_offset,
+            parsed.category_count as u64,
+            vec_elem,
+            "category_vectors",
+        )?;
+        if parsed.category_names_offset > file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupted category_names_offset exceeds file size",
+            ));
+        }
+    }
+
+    Ok(parsed)
 }
 
 #[allow(clippy::too_many_arguments)]
