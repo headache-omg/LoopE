@@ -71,3 +71,7 @@ cargo run --release --bin loope-gui -- --port 8787 \
 | [`src/graph_engine.rs`](src/graph_engine.rs) | 2-level ICF routing & non-Top-K multi-DB inference engine (`GraphEngine`) |
 | [`src/safety.rs`](src/safety.rs) | Built-in fail-closed safety gate |
 | [`src/teacher.rs`](src/teacher.rs) | Iterative compiler calibration support (`CompilerProfile`) |
+
+## License and attribution
+
+LoopE is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution and [ATTRIBUTION.md](ATTRIBUTION.md) for the additional offline redistribution permission and requested online credit. JSQNL is a separate project under its own license.
