@@ -71,3 +71,7 @@ cargo run --release --bin loope-gui -- --port 8787 \
 | [`src/graph_engine.rs`](../../src/graph_engine.rs) | 雙層 ICF 路由與非 Top-K 多庫跨庫推論引擎 `GraphEngine` |
 | [`src/safety.rs`](../../src/safety.rs) | 內建失效安全閘道 |
 | [`src/teacher.rs`](../../src/teacher.rs) | 外部教師模型反覆校準支援模組（`CompilerProfile`） |
+
+## 授權
+
+LoopE 採用 [MIT 授權](../../LICENSE)。

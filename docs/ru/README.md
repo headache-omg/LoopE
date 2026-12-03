@@ -71,3 +71,7 @@ cargo run --release --bin loope-gui -- --port 8787 \
 | [`src/graph_engine.rs`](../../src/graph_engine.rs) | Двухуровневая ICF-маршрутизация и движок вывода без Top-K (`GraphEngine`) |
 | [`src/safety.rs`](../../src/safety.rs) | Встроенный отказобезопасный шлюз безопасности (fail-closed) |
 | [`src/teacher.rs`](../../src/teacher.rs) | Поддержка итеративной калибровки компилятора (`CompilerProfile`) |
+
+## Лицензия
+
+LoopE распространяется по [лицензии MIT](../../LICENSE).

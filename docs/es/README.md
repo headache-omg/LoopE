@@ -71,3 +71,7 @@ cargo run --release --bin loope-gui -- --port 8787 \
 | [`src/graph_engine.rs`](../../src/graph_engine.rs) | Enrutamiento ICF de 2 niveles y motor de inferencia multibase sin Top-K (`GraphEngine`) |
 | [`src/safety.rs`](../../src/safety.rs) | Puerta de seguridad integrada de fallo seguro (fail-closed) |
 | [`src/teacher.rs`](../../src/teacher.rs) | Soporte de calibración iterativa del compilador (`CompilerProfile`) |
+
+## Licencia
+
+LoopE se distribuye bajo la [licencia MIT](../../LICENSE).

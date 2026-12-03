@@ -154,3 +154,7 @@ cargo run --release --bin loope-gui -- --port 8787 \
 | [`src/graph_engine.rs`](src/graph_engine.rs) | 2-level ICF routing & non-Top-K multi-DB inference engine (`GraphEngine`) |
 | [`src/safety.rs`](src/safety.rs) | Built-in fail-closed safety gate |
 | [`src/teacher.rs`](src/teacher.rs) | Iterative compiler calibration support (`CompilerProfile`) |
+
+## License
+
+LoopE is available under the [MIT License](LICENSE).
