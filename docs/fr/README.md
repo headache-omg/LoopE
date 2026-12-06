@@ -2,75 +2,53 @@
 
 [English](../../README.md) · [日本語](../ja/README.md) · [繁體中文](../zh-Hant/README.md) · Français · [Español](../es/README.md) · [Русский](../ru/README.md)
 
-**LoopE (Loop Elevation)** est une architecture d'inférence IA et de mémoire en graphe entièrement écrite en Rust, articulée autour de l'itération conditionnelle (Attention-Drip) et de bases de données externes `.loope`. Sans Self-Attention ni balayage Top-K exhaustif, elle sépare l'inférence de l'apprentissage pour offrir une exécution **rapide, économe en mémoire et basse consommation**.
+**LoopE (Loop Elevation)** est un moteur d'inférence à mémoire de graphe 100 % Rust sans GPU, sans Softmax et sans balayage Top-K exhaustif. Il associe des bases binaires `LOOPEB04` lues à la demande, un **pipeline Drip en 3 étapes (`Attention-Drip v2` + `Bamboo-Drip` + `Espresso-Drip`)**, des sessions multi-tours `DripSession` (`chat`), des overlays atomiques (`INJECT`) et une **garde de sécurité fail-closed verrouillée à 256 étapes** sur le montage et chaque étape Drip.
 
 ### Architecture de base
 
-- **La dimension `D` comme norme de performance** : toutes les bases montées partagent une résolution vectorielle `f32` non quantifiée configurable `D` (par défaut `256D`, tout entier positif), sans concaténer les dimensions selon le nombre de sources.
-- **Montage multi-bases (Mémoire de base + Mémoire additionnelle)** :
-  - **Base de lecture seule (`PreLearning`)** : fichiers binaires `LOOPEB03` précompilés (rétrocompatibles `LOOPEB02`) depuis des sources `.jsqnl`. Au démarrage, seuls l'en-tête et la table pivot sont chargés ; nœuds, vecteurs, centroïdes, arêtes, index et contenus sont lus à la demande.
-  - **Partitionnement hiérarchique à 2 niveaux & routage ICF** : les nœuds sont stockés dans des plages contiguës `[node_start, node_end)` par catégorie principale/secondaire. Le routage par fréquence inverse de catégorie (ICF) et centroïdes réduit immédiatement l'espace de recherche et renvoie `Break` en cas de preuves insuffisantes.
-  - **Montage balisé par langue** : montez plusieurs langues simultanément via `--db ja:PATH` / `--db en:PATH` avec routage automatique selon la langue de la requête.
-  - **Base additionnelle (`PostLearning` / `INJECT`)** : couche `.loope` légère et inscriptible permettant d'ajouter immédiatement des nœuds et des liens croisés sans modifier les bases de lecture seule.
-- **Exploration de graphe sans Top-K (`GraphEngine`)** :
-  1. Sélection des candidats d'entrée via recherche d'index en `O(log M)` et routage ICF à 2 niveaux.
-  2. Itération de `DripStages` dans le budget `L-par`, en ne parcourant que les arêtes de la partition, le voisinage physique et les liens croisés.
-  3. Réévaluation face au vecteur fixe `anchor_vector` et au vecteur évolutif `current_vector` selon `G-par` (adhérence au sujet) et `E-par` (énergie expressive) pour choisir `Emit`, `Finish` ou `Break`.
-  4. Lecture différée sur disque uniquement pour les nœuds effectivement émis (`Emit`).
-- **Garde de sécurité intégrée** : intègre une garde de sécurité à sûreté intégrée (fail-closed) sur les chemins d'inférence, de compilation et d'injection.
+- **Dimension vectorielle partagée `D`** : toutes les bases montées partagent une résolution `f32` non quantifiée configurable `D` (par défaut `256D`).
+- **Montage multi-bases (`LOOPEB04` + Overlay atomique)** :
+  - **Base de lecture seule (`PreLearning`)** : format binaire `LOOPEB04` / `LOOPEB03` (compatible `LOOPEB02`) avec en-tête auto-descriptif 192B, postings pondérés 6B unifiés, vecteurs `[Key|Value]` adjacents, plafond équilibré par catégorie (`<= 8 192`) et métadonnées de polarité DI intégrées.
+  - **Routage ICF par base & montage multilingue** : quotas indépendants par base (`--db ja:PATH` / `--db en:PATH` / `--db any:PATH`) et `Break` immédiat en cas de preuves insuffisantes.
+  - **Overlay inscriptible (`PostLearning` / `INJECT`)** : ajout transactionnel avec retour arrière automatique en mémoire si la sauvegarde disque échoue.
+- **Pipeline Drip en 3 étapes (`GraphEngine` / `DripSession`)** :
+  1. **Attention-Drip v2** : séparation Q/K/V, porte non-Softmax à 4 têtes (sujet / intention / polarité DI / `E-par`), recoupement local `k <= 16` et couverture résiduelle multi-sauts.
+  2. **Bamboo-Drip** : liaison de slots numériques/unités sur les nœuds `@BAMBOO_V1`, calcul CPU exact avec explication étape par étape, et distillation auto-vérifiée depuis GSM8K (`distill-bamboo`).
+  3. **Espresso-Drip** : revectorisation par phrase des preuves multi-nœuds, déduplication, alignement sur l'ordre de la requête et synthèse déterministe.
+- **Garde de sécurité verrouillée à 256 étapes** : appliquée de bout en bout (`Compile`, `Inject`, `Mount`, `Query`, `DripV2`, `Bamboo`, `Espresso`, `Emit`) avec preuves cryptographiques chaînées (`DripGateProof`) et canari d'intégrité à l'exécution.
 
 ### Démarrage rapide
 
-Lancez `cargo run --bin loope-gui -- --port 8787` et ouvrez `http://127.0.0.1:8787`. Sans chemin de base, l’interface crée une base de démonstration. `import` convertit les jeux de données pris en charge en JSQNL, `supervise` produit du JSQNL supervisé par un modèle enseignant et `calibrate` ajuste le profil du compilateur. Les requêtes ordinaires utilisent les bases montées.
-
 ```sh
-# Exécuter les tests et l'exemple d'atteignabilité
 cargo test --offline --all-targets
-cargo run --offline --example reachability
-
-# Compiler une base de connaissances en lecture seule (PreLearning)
-cargo run --release --bin loope-compile -- build \
-  --output knowledge-256d.loope \
-  --dim 256 \
-  /path/to/dataset.jsqnl
-
-# Injecter dynamiquement dans une base additionnelle (PostLearning / INJECT)
-cargo run --release --bin loope-compile -- inject overlay.loope \
-  --dim 256 \
-  --title "Note" \
-  --body "Connaissance ajoutée à l'overlay sans modifier la base principale." \
-  --cross-link knowledge-256d:0
-
-# Interroger plusieurs bases sans balayage Top-K
-cargo run --release --bin loope-compile -- query \
-  --db en:knowledge-256d.loope \
-  --overlay overlay.loope \
-  --epar 3.5 --gpar 8.0 --lpar 6 \
-  "volcano magma"
-
-# Inspecter l'en-tête à la demande
-cargo run --release --bin loope-compile -- info knowledge-256d.loope
-
-# Lancer l'interface Web (serveur HTTP en bibliothèque standard Rust)
-cargo run --release --bin loope-gui -- --port 8787 \
-  --db en:knowledge-256d.loope \
-  --overlay overlay.loope
+cargo run --release --bin loope-compile -- build --format v4 --output knowledge-v4.loope --dim 256 /path/to/dataset.jsqnl
+cargo run --release --bin loope-compile -- distill-bamboo --output bamboo.jsqnl --gsm8k /path/to/gsm8k_train.jsonl
+cargo run --release --bin loope-compile -- build --format v4 --output bamboo-v4.loope --dim 256 bamboo.jsqnl
+cargo run --release --bin loope-compile -- chat --db en:knowledge-v4.loope --db any:bamboo-v4.loope
+cargo run --release --bin loope-gui -- --port 8787 --db en:knowledge-v4.loope --overlay overlay.loope
 ```
 
 ### Structure des modules
 
 | Module | Rôle |
 | --- | --- |
-| [`src/core.rs`](../../src/core.rs) | `LoopE`, `LoopDecision` (`Continue` / `Emit` / `Finish` / `Return` / `Break`), `SequenceExit` |
-| [`src/parameters.rs`](../../src/parameters.rs) | `EPar` (entier au pas de 0,001), `GPar` (`0..=10`), `LPar` (entier décimal en précision arbitraire) |
+| [`src/core.rs`](../../src/core.rs) | `LoopE`, `LoopDecision`, `SequenceExit` |
+| [`src/parameters.rs`](../../src/parameters.rs) | `EPar`, `GPar`, `LPar` |
 | [`src/learning.rs`](../../src/learning.rs) | Traits `PreLearning` et `PostLearning` |
-| [`src/knowledge.rs`](../../src/knowledge.rs) | `KnowledgeRecord`, `LoopeDb`, `LoopeCodec`, `cosine_similarity`, `normalize_f32` |
-| [`src/drip.rs`](../../src/drip.rs) | `AttentionDrip`, `DripStages`, `ReevaluationPolicy`, `emotion_alignment` |
-| [`src/inference.rs`](../../src/inference.rs) | `DripVectorState` (`anchor_vector` fixe + `current_vector` évolutif), `Inference` |
-| [`src/compiler.rs`](../../src/compiler.rs) | Compilateur `LOOPEB03`, `BinaryGraphDb` à la demande, `MemoryBank` multi-bases, `BinaryPreLearner`, `OverlayPostLearner` |
-| [`src/graph_engine.rs`](../../src/graph_engine.rs) | Routage ICF à 2 niveaux et moteur d'inférence multi-bases sans Top-K (`GraphEngine`) |
-| [`src/safety.rs`](../../src/safety.rs) | Garde de sécurité intégrée à sûreté intégrée (fail-closed) |
-| [`src/teacher.rs`](../../src/teacher.rs) | Calibration itérative du compilateur (`CompilerProfile`) |
+| [`src/knowledge.rs`](../../src/knowledge.rs) | `KnowledgeRecord`, `LoopeDb`, `cosine_similarity`, `normalize_f32` |
+| [`src/drip.rs`](../../src/drip.rs) | `AttentionDrip`, `DripStages`, `ReevaluationPolicy` |
+| [`src/drip_v2.rs`](../../src/drip_v2.rs) | Attention-Drip v2 (Q/K/V, 4 têtes non-Softmax, couverture résiduelle) |
+| [`src/bamboo_drip.rs`](../../src/bamboo_drip.rs) | Bamboo-Drip (`@BAMBOO_V1`, évaluateur CPU exact, `distill-bamboo`) |
+| [`src/espresso_drip.rs`](../../src/espresso_drip.rs) | Espresso-Drip (synthèse déterministe multi-nœuds par phrase) |
+| [`src/format_v4.rs`](../../src/format_v4.rs) | Format `LOOPEB04` (192B, postings 6B, DI embarqué, payloads compacts) |
+| [`src/learn_opt.rs`](../../src/learn_opt.rs) | Séparation titre/corps, stemming déterministe, expansion de synonymes protégée DI |
+| [`src/lexicon.rs`](../../src/lexicon.rs) | Chargeur binaire léger de lexiques |
+| [`src/polarity.rs`](../../src/polarity.rs) | Observation de polarité DI et négation (option [`src/polarity_unidic.rs`](../../src/polarity_unidic.rs)) |
+| [`src/inference.rs`](../../src/inference.rs) | `DripVectorState`, `Inference` |
+| [`src/compiler.rs`](../../src/compiler.rs) | Compilateur `LOOPEB04`/`LOOPEB03`, `BinaryGraphDb` à la demande, `MemoryBank` scellé à 256 étapes |
+| [`src/graph_engine.rs`](../../src/graph_engine.rs) | Moteur multi-bases `GraphEngine` et `DripSession` |
+| [`src/safety.rs`](../../src/safety.rs) | Garde de sécurité à 256 étapes, `DripGateProof` et canari d'intégrité |
+| [`src/teacher.rs`](../../src/teacher.rs) | Calibration et supervision (`CompilerProfile`, `supervise`) |
 
 ## Licence
 

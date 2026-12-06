@@ -83,12 +83,17 @@ cargo run --release --bin loope-gui -- --port 8787 \
 | [`src/espresso_drip.rs`](../../src/espresso_drip.rs) | Espresso-Drip（絞った証拠の再ベクトル化・文単位残差抽出・クエリ順整列・決定論的統合） |
 | [`src/format_v4.rs`](../../src/format_v4.rs) | `LOOPEB04` 192B 自己記述ヘッダ・統合 6B 重み付きポスティング・内蔵 DI・コンパクトペイロード |
 | [`src/learn_opt.rs`](../../src/learn_opt.rs) | 学習最適化（見出し/本文分離・決定論的ステミング・DI 保護付きコンパイル時同義語展開） |
+| [`src/lexicon.rs`](../../src/lexicon.rs) | 極性・同義語テーブル用の軽量バイナリ辞書ローダ |
 | [`src/inference.rs`](../../src/inference.rs) | `DripVectorState`（固定 `anchor_vector`＋可変 `current_vector`）・`Inference` |
-| [`src/compiler.rs`](../../src/compiler.rs) | `LOOPEB03` / `LOOPEB04` コンパイラ・オンデマンド `BinaryGraphDb`・256 段マウント監査付き `MemoryBank` |
-| [`src/graph_engine.rs`](../../src/graph_engine.rs) | 複数 DB 横断推論エンジン `GraphEngine` & マルチターン `DripSession` |
-| [`src/polarity.rs`](../../src/polarity.rs) | DI 極性・否定観測モジュール（任意で `--features unidic` 対応） |
+| [`src/compiler.rs`](../../src/compiler.rs) | `LOOPEB04` / `LOOPEB03` コンパイラ・オンデマンド `BinaryGraphDb`・原子的ロールバック＆256 段マウント監査付き `MemoryBank` |
+| [`src/graph_engine.rs`](../../src/graph_engine.rs) | 複数 DB 横断 3 段 Drip 推論エンジン `GraphEngine` & マルチターン `DripSession` |
+| [`src/polarity.rs`](../../src/polarity.rs) | DI 極性・否定観測モジュール（任意で `--features unidic` 対応：[`src/polarity_unidic.rs`](../../src/polarity_unidic.rs)） |
 | [`src/safety.rs`](../../src/safety.rs) | 256 段フェイルクローズ安全ゲート・`DripGateProof` 連鎖証明・実行時自己診断カナリア |
 | [`src/teacher.rs`](../../src/teacher.rs) | 外部教師モデルとの反復校正（`CompilerProfile`）支援モジュール |
+
+### 再現ベンチマーク結果（`d7c5d7f`・256 段安全ゲート有効・全 56 テスト通過）
+
+- `cargo run --release --locked --example graph_query_bench`（3,000 クエリ実測）: **p50 47.71 µs / p95 89.90 µs**、ピーク RSS **20,300 KiB**
 
 ## ライセンス
 

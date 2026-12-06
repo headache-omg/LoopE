@@ -2,75 +2,53 @@
 
 [English](../../README.md) · [日本語](../ja/README.md) · [繁體中文](../zh-Hant/README.md) · [Français](../fr/README.md) · [Español](../es/README.md) · Русский
 
-**LoopE (Loop Elevation)** — это архитектура ИИ-вывода и графовой памяти на чистом Rust, основанная на условных итерациях (Attention-Drip) и внешних базах данных `.loope`. Без Self-Attention и полного перебора Top-K она разделяет вывод и обучение, обеспечивая **малое потребление памяти, низкое энергопотребление и высокую скорость работы**.
+**LoopE (Loop Elevation)** — движок вывода по графовой памяти на чистом Rust без GPU, без Softmax и без полного перебора Top-K. Он объединяет бинарные БД `LOOPEB04` с чтением по требованию, **3-ступенчатый конвейер Drip (`Attention-Drip v2` + `Bamboo-Drip` + `Espresso-Drip`)**, многоходовые сессии `DripSession` (`chat`), атомарные оверлеи (`INJECT`) и **256-ступенчатый fail-closed шлюз безопасности** на этапе монтирования и каждой стадии Drip.
 
 ### Ключевая архитектура
 
-- **Размерность `D` как стандарт производительности**: все подключённые базы используют единую настраиваемую размерность неквантованных векторов `f32` `D` (по умолчанию `256D`, любое положительное целое), без конкатенации размерностей по числу источников.
-- **Подключение нескольких баз `.loope` (основная память + дополнительный оверлей)**:
-  - **Основная БД (`PreLearning`)**: предкомпилированные бинарные файлы `LOOPEB03` только для чтения (с обратной совместимостью с `LOOPEB02`), собираемые из `.jsqnl`. При запуске читаются только компактный заголовок и таблица смещений; узлы, векторы, центроиды категорий, рёбра, индексы и тексты загружаются по требованию.
-  - **Двухуровневое партиционирование категорий и ICF-маршрутизация**: узлы физически размещаются в непрерывных диапазонах `[node_start, node_end)` по основным и подкатегориям. Маршрутизация по обратной частоте категорий (ICF) и центроидам сужает область поиска и сразу возвращает `Break` при недостатке оснований.
-  - **Языковые теги при монтировании**: одновременное подключение баз на разных языках через `--db ja:PATH` / `--db en:PATH` с автоматическим выбором по языку запроса.
-  - **Дополнительная БД (`PostLearning` / `INJECT`)**: лёгкий записываемый `.loope`-оверлей, позволяющий мгновенно добавлять новые узлы и перекрёстные связи без изменения основных баз.
-- **Графовый поиск без Top-K (`GraphEngine`)**:
-  1. Поиск входных кандидатов по индексу признаков за `O(log M)` с двухуровневой ICF-маршрутизацией.
-  2. Итеративное выполнение `DripStages` в пределах бюджета `L-par` с обходом только рёбер выбранной партиции, физического соседства и перекрёстных ссылок оверлея.
-  3. Переоценка кандидатов относительно фиксированного `anchor_vector` и обновляемого `current_vector` с учётом `G-par` (удержание темы) и `E-par` (выразительная энергия) для выбора `Emit`, `Finish` или `Break`.
-  4. Отложенное чтение текстового содержимого с диска только для итоговых (`Emit`) узлов.
-- **Встроенный шлюз безопасности**: встроенный отказобезопасный (fail-closed) шлюз безопасности на путях вывода, компиляции и инъекции.
+- **Общая размерность векторов `D`**: все подключённые БД разделяют настраиваемую неквантованную размерность `f32` `D` (по умолчанию `256D`).
+- **Мультибазовое монтирование (`LOOPEB04` + атомарный оверлей)**:
+  - **Основная БД (`PreLearning`)**: бинарный формат `LOOPEB04` / `LOOPEB03` (совместим с `LOOPEB02`) со 192-байтным самоописывающимся заголовком, унифицированными 6-байтными взвешенными постингами, смежными векторами `[Key|Value]`, сбалансированным лимитом категорий (`<= 8 192`) и встроенной полярностью DI.
+  - **Per-DB ICF-маршрутизация и языковые теги**: независимые квоты на каждую БД (`--db ja:PATH` / `--db en:PATH` / `--db any:PATH`) и немедленный `Break` при недостатке оснований.
+  - **Записываемый оверлей (`PostLearning` / `INJECT`)**: транзакционное добавление узлов с автоматическим откатом в памяти при ошибке записи на диск.
+- **3-ступенчатый конвейер Drip (`GraphEngine` / `DripSession`)**:
+  1. **Attention-Drip v2**: разделение Q/K/V, 4-головочный non-Softmax шлюз (тема / намерение / полярность DI / `E-par`), локальная перекрёстная проверка `k <= 16` и многоходовой обход по остаточному покрытию.
+  2. **Bamboo-Drip**: привязка чисел и единиц к узлам `@BAMBOO_V1`, точные вычисления на CPU с пошаговым объяснением и самопроверяемая дистилляция из GSM8K (`distill-bamboo`).
+  3. **Espresso-Drip**: перевекторизация предложений из отобранных узлов, дедупликация, выравнивание по порядку запроса и детерминированный синтез.
+- **256-ступенчатый fail-closed шлюз безопасности**: сквозная проверка на `Compile`, `Inject`, `Mount`, `Query`, `DripV2`, `Bamboo`, `Espresso` и `Emit` с криптографической цепочкой доказательств (`DripGateProof`) и встроенным самотестированием.
 
 ### Быстрый старт
 
-Запустите `cargo run --bin loope-gui -- --port 8787` и откройте `http://127.0.0.1:8787`. Без путей к базам интерфейс создаёт демонстрационную базу. `import` преобразует поддерживаемые наборы данных в JSQNL, `supervise` формирует JSQNL с помощью модели-учителя, а `calibrate` настраивает профиль компилятора. Обычные запросы используют подключённые базы.
-
 ```sh
-# Запуск тестов и примера достижимости
 cargo test --offline --all-targets
-cargo run --offline --example reachability
-
-# Компиляция основной БД только для чтения (PreLearning)
-cargo run --release --bin loope-compile -- build \
-  --output knowledge-256d.loope \
-  --dim 256 \
-  /path/to/dataset.jsqnl
-
-# Динамическое добавление узла в оверлей (PostLearning / INJECT)
-cargo run --release --bin loope-compile -- inject overlay.loope \
-  --dim 256 \
-  --title "Заметка" \
-  --body "Знание, добавленное в оверлей без изменения основной базы." \
-  --cross-link knowledge-256d:0
-
-# Запрос по нескольким БД без полного перебора Top-K
-cargo run --release --bin loope-compile -- query \
-  --db en:knowledge-256d.loope \
-  --overlay overlay.loope \
-  --epar 3.5 --gpar 8.0 --lpar 6 \
-  "volcano magma"
-
-# Инспекция заголовка по требованию
-cargo run --release --bin loope-compile -- info knowledge-256d.loope
-
-# Запуск Web GUI (HTTP-сервер на стандартной библиотеке Rust)
-cargo run --release --bin loope-gui -- --port 8787 \
-  --db en:knowledge-256d.loope \
-  --overlay overlay.loope
+cargo run --release --bin loope-compile -- build --format v4 --output knowledge-v4.loope --dim 256 /path/to/dataset.jsqnl
+cargo run --release --bin loope-compile -- distill-bamboo --output bamboo.jsqnl --gsm8k /path/to/gsm8k_train.jsonl
+cargo run --release --bin loope-compile -- build --format v4 --output bamboo-v4.loope --dim 256 bamboo.jsqnl
+cargo run --release --bin loope-compile -- chat --db en:knowledge-v4.loope --db any:bamboo-v4.loope
+cargo run --release --bin loope-gui -- --port 8787 --db en:knowledge-v4.loope --overlay overlay.loope
 ```
 
 ### Структура модулей
 
 | Модуль | Назначение |
 | --- | --- |
-| [`src/core.rs`](../../src/core.rs) | `LoopE`, `LoopDecision` (`Continue` / `Emit` / `Finish` / `Return` / `Break`), `SequenceExit` |
-| [`src/parameters.rs`](../../src/parameters.rs) | `EPar` (целое с шагом 0.001), `GPar` (`0..=10`), `LPar` (десятичное целое произвольной точности) |
+| [`src/core.rs`](../../src/core.rs) | `LoopE`, `LoopDecision`, `SequenceExit` |
+| [`src/parameters.rs`](../../src/parameters.rs) | `EPar`, `GPar`, `LPar` |
 | [`src/learning.rs`](../../src/learning.rs) | Трейты `PreLearning` и `PostLearning` |
-| [`src/knowledge.rs`](../../src/knowledge.rs) | `KnowledgeRecord`, `LoopeDb`, `LoopeCodec`, `cosine_similarity`, `normalize_f32` |
-| [`src/drip.rs`](../../src/drip.rs) | `AttentionDrip`, `DripStages`, `ReevaluationPolicy`, `emotion_alignment` |
-| [`src/inference.rs`](../../src/inference.rs) | `DripVectorState` (фиксированный `anchor_vector` + обновляемый `current_vector`), `Inference` |
-| [`src/compiler.rs`](../../src/compiler.rs) | Компилятор `LOOPEB03`, on-demand `BinaryGraphDb`, мультибазовый `MemoryBank`, `BinaryPreLearner`, `OverlayPostLearner` |
-| [`src/graph_engine.rs`](../../src/graph_engine.rs) | Двухуровневая ICF-маршрутизация и движок вывода без Top-K (`GraphEngine`) |
-| [`src/safety.rs`](../../src/safety.rs) | Встроенный отказобезопасный шлюз безопасности (fail-closed) |
-| [`src/teacher.rs`](../../src/teacher.rs) | Поддержка итеративной калибровки компилятора (`CompilerProfile`) |
+| [`src/knowledge.rs`](../../src/knowledge.rs) | `KnowledgeRecord`, `LoopeDb`, `cosine_similarity`, `normalize_f32` |
+| [`src/drip.rs`](../../src/drip.rs) | `AttentionDrip`, `DripStages`, `ReevaluationPolicy` |
+| [`src/drip_v2.rs`](../../src/drip_v2.rs) | Attention-Drip v2 (Q/K/V, 4-головочный non-Softmax шлюз, остаточное покрытие) |
+| [`src/bamboo_drip.rs`](../../src/bamboo_drip.rs) | Bamboo-Drip (`@BAMBOO_V1`, точный CPU-вычислитель, `distill-bamboo`) |
+| [`src/espresso_drip.rs`](../../src/espresso_drip.rs) | Espresso-Drip (детерминированный синтез по предложениям) |
+| [`src/format_v4.rs`](../../src/format_v4.rs) | Формат `LOOPEB04` (192B, 6B постинги, встроенный DI, компактный payload) |
+| [`src/learn_opt.rs`](../../src/learn_opt.rs) | Разделение заголовка/текста, стемминг и синонимы с защитой DI |
+| [`src/lexicon.rs`](../../src/lexicon.rs) | Компактный бинарный загрузчик словарей |
+| [`src/polarity.rs`](../../src/polarity.rs) | Наблюдение полярности DI и отрицаний (опция [`src/polarity_unidic.rs`](../../src/polarity_unidic.rs)) |
+| [`src/inference.rs`](../../src/inference.rs) | `DripVectorState`, `Inference` |
+| [`src/compiler.rs`](../../src/compiler.rs) | Компилятор `LOOPEB04`/`LOOPEB03`, on-demand `BinaryGraphDb`, `MemoryBank` с 256-ступенчатым аудитом |
+| [`src/graph_engine.rs`](../../src/graph_engine.rs) | Мультибазовый движок `GraphEngine` и `DripSession` |
+| [`src/safety.rs`](../../src/safety.rs) | 256-ступенчатый fail-closed шлюз, `DripGateProof` и canary-самопроверка |
+| [`src/teacher.rs`](../../src/teacher.rs) | Калибровка и учительская супервизия (`CompilerProfile`, `supervise`) |
 
 ## Лицензия
 

@@ -2,7 +2,7 @@
 
 English · [日本語](docs/ja/README.md) · [繁體中文](docs/zh-Hant/README.md) · [Français](docs/fr/README.md) · [Español](docs/es/README.md) · [Русский](docs/ru/README.md)
 
-**LoopE (Loop Elevation)** is a Rust engine for querying local graph memory. Use it to prototype a searchable knowledge base, inspect which records a query reached and how it got there, or add project-specific notes through a writable overlay while keeping your compiled base database read-only. The bundled browser demo lets you try a query and inspect its trace before preparing any data.
+**LoopE (Loop Elevation)** is a pure-Rust, zero-GPU graph-memory inference engine built around conditional iteration without Softmax or brute-force Top-K scanning. It combines on-demand `LOOPEB04` binary graph databases, a **3-stage Drip pipeline (`Attention-Drip v2` + `Bamboo-Drip` + `Espresso-Drip`)**, multi-turn `DripSession` (`chat`), writable overlays (`INJECT`), and a **256-stage fail-closed interlocked safety gate** across Mount and every Drip stage.
 
 ## Quick Start
 
@@ -24,32 +24,35 @@ Press Ctrl+C in the terminal to stop the server. If port 8787 is in use, pass a 
 
 ```mermaid
 flowchart TD
-    Source["JSQNL source"] --> Build["Compile / PreLearning"]
-    Build --> Base["Read-only .loope base DB"]
-    Notes["New records and cross-links"] --> Inject["Inject / PostLearning"]
+    Source["JSQNL / GSM8K source"] --> Build["Compile / distill-bamboo (PreLearning)"]
+    Build --> Base["Read-only LOOPEB04 / LOOPEB03 base DBs"]
+    Notes["New records and cross-links"] --> Inject["Atomic Inject (PostLearning)"]
     Inject --> Overlay["Writable overlay DB"]
-    Base --> Bank["MemoryBank (shared vector dimension)"]
-    Overlay --> Bank
-    Bank --> Route["Language selection, ICF routing and feature-index lookup"]
-    Query["CLI or Web GUI query"] --> Gate["Query safety gate"]
-    Gate --> Route
-    Gate --> Stop["Early Break"]
-    Route --> Drip["Attention-Drip: re-evaluate local candidates"]
+    Base --> Mount["MemoryBank Mount (256-stage audit & seal)"]
+    Overlay --> Mount
+    Query["CLI / chat / Web GUI query"] --> Gate["256-stage Query safety gate (DripGateProof)"]
+    Gate --> Route["Language routing & per-DB 2-level ICF routing"]
+    Gate --> Stop["Fail-closed Break"]
+    Mount --> Route
+    Route --> Drip["1. Attention-Drip v2 (Q/K/V, 4-head gate, residual k<=16)"]
     Route --> Stop
-    Drip -->|Emit and continue within budget| Drip
-    Drip -->|Finish, Break or budget exhaustion| Fetch["Read emitted node payloads on demand"]
-    Fetch --> Result["Result with status and trace"]
-    Stop --> Result
+    Drip -->|Emit and continue within L-par| Drip
+    Drip -->|Finish / budget| Fetch["On-demand payload seek"]
+    Fetch --> Bamboo["2. Bamboo-Drip (CPU exact math + slot gate)"]
+    Bamboo --> Espresso["3. Espresso-Drip (sentence re-vector synthesis)"]
+    Espresso --> EmitGate["256-stage Emit verification"]
+    EmitGate --> Result["Result with status & Drip trace"]
+    EmitGate --> Stop
 ```
 
 ### Core Design
 
 - **Shared vector dimension `D`**: All mounted databases share a configurable unquantized `f32` vector resolution `D` (default `256D`, any positive integer) rather than concatenating dimensions per asset.
-- **Multi-DB Mounting (Base Memory + Overlay Memory)**:
+- **Multi-DB Mounting (`LOOPEB04` Base Memory + Atomic Overlay Memory)**:
   - **Base DB (`PreLearning`)**: Read-only `LOOPEB04` / `LOOPEB03` binaries (backward-compatible with `LOOPEB02`) pre-compiled from `.jsqnl` sources. `LOOPEB04` adds a 192B self-describing header, unified 6B weighted postings, adjacent `[Key|Value]` vectors, balanced category caps (`<= 8,192`), and embedded DI polarity metadata while staying fully on-demand.
   - **2-Level Category Partitioning & Per-DB ICF Routing**: Guarantees independent denominators and category quotas per mounted DB so coarse DBs never starve fine-grained DBs, returning `Break` immediately when evidence is insufficient.
-  - **Language-Tagged Mounts**: Mount multilingual DBs simultaneously via `--db ja:PATH` / `--db en:PATH` with automatic query-language routing.
-  - **Overlay DB (`PostLearning` / `INJECT`)**: Lightweight writable `.loope` overlay that appends new nodes and cross-links immediately without modifying read-only base DBs.
+  - **Language-Tagged Mounts**: Mount multilingual DBs simultaneously via `--db ja:PATH` / `--db en:PATH` / `--db any:PATH` with automatic query-language routing.
+  - **Overlay DB (`PostLearning` / `INJECT`)**: Lightweight writable `.loope` overlay that appends new nodes and cross-links transactionally (rolling back in-memory state if disk persistence fails) without modifying read-only base DBs.
 - **3-Stage Drip Pipeline (`GraphEngine` / `DripSession`)**:
   1. **Attention-Drip v2**: Q/K/V separation, structured 4-head non-Softmax gate (topic / intent / DI polarity / `E-par`), local `k <= 16` candidate cross-check, and residual-coverage multi-hop traversal across heterogeneous DBs in milliseconds.
   2. **Bamboo-Drip**: Binds numbers and unit hints from queries into `@BAMBOO_V1` method nodes and executes exact CPU arithmetic + step-by-step explanations (fail-closed `Break` when required slots are missing). Includes `loope-compile distill-bamboo` for self-verified distillation from GSM8K.
@@ -60,11 +63,9 @@ flowchart TD
 
 | Approach | Typical mechanism | Where LoopE differs or overlaps |
 | --- | --- | --- |
-| Transformer | Self-attention mixes token representations in a Transformer model. | LoopE uses graph records and conditional iteration without self-attention. Comparing answer quality requires a task and output format both systems can support. |
-| Retrieval-augmented generation (RAG) | Retrieves external evidence and supplies it to a generator. Retriever implementations vary. | LoopE routes through external memory and assembles emitted payloads. A retrieval comparison can use the same corpus and score evidence IDs independently of generation. |
-| Graph search and reasoning | Traverses relations using a traversal policy, search algorithm or inference rules. | LoopE also traverses a graph, with candidate selection informed by indexed features, categories, local neighborhoods and overlay links. A bounded graph walk is a useful baseline for shared reachability tasks. |
-
-These approaches can overlap. The measurements below cover LoopE on a small fixture.
+| Transformer | Self-attention mixes token representations in a Transformer model. | LoopE uses graph records and conditional iteration (`Attention-Drip v2`) without Softmax or GPU weights. Comparing answer quality requires a task and output format both systems can support. |
+| Retrieval-augmented generation (RAG) | Retrieves external evidence and supplies it to a generator. Retriever implementations vary. | LoopE routes through on-demand external memory, executes exact CPU methods (`Bamboo-Drip`), and deterministically synthesizes multi-node evidence (`Espresso-Drip`). |
+| Graph search and reasoning | Traverses relations using a traversal policy, search algorithm or inference rules. | LoopE traverses a partitioned graph with Q/K/V residual coverage, category centroids, local neighborhoods, and overlay links under a strict `L-par` budget. |
 
 ## Reproduce the benchmarks
 
@@ -94,48 +95,60 @@ PYTHON
 
 ### Results
 
-One run on x86-64 Linux 7.3.5 (Intel Core i7-1165G7), with Rust 1.100.1 and the locked dependencies in release mode. Engine source revision `ff79fdd263a3b391f1a013e27bb3d196d5ce47fa`.
+Reproduced on x86-64 Linux in release mode at revision `d7c5d7f` (with the full 256-stage Mount/Drip safety interlock enabled and all 56 tests passing):
 
 | Workload | Result |
 | --- | --- |
-| Reachability | The direct goal was reached in 1 evaluation with either limit. The three-hop goal was reached in 3 evaluations with limit 4 only. The dead end, cycle and five-hop goal returned no token with either limit. |
-| Warm graph queries | All 3 fixtures matched their expected status and first record. Across 3,000 timed queries, p50 was 204.84 µs and p95 was 360.54 µs. |
-| Peak benchmark process RSS | 17,764 KiB, including fixture setup. |
-| Cold startup, larger-corpus quality and other-system baselines | Pending |
-
-For a comparison run, publish the source revision, corpus and query fixtures, labeled evidence or answers, exact commands and configuration, hardware, OS, toolchain, and warm or cold cache procedure. Keep the corpus and query order fixed across systems, document how each system gets access to the corpus, and predefine the scoring rules. Report evidence recall and correct abstention for retrieval, an answer rubric for generation where applicable, and latency percentiles and peak RSS under the same test conditions. Record the compile or indexing cost separately.
+| Full test suite (`cargo test --locked --all-targets`) | **56 / 56 passed**, 0 warnings (includes `LOOPEB04`, 3-stage Drip, `DripSession`, 256-stage safety gate, and atomic import/overlay regression tests). |
+| Reachability (`--example reachability`) | Direct goal reached in 1 evaluation (limit 1 & 4); 3-hop goal reached in 3 evaluations (limit 4 only); dead end, cycle, and beyond-limit cases returned `None`. |
+| Warm graph queries (`--example graph_query_bench`, 3,000 timed queries) | All 3 fixtures matched expected status and record ID: **p50 47.71 µs**, **p95 89.90 µs**. |
+| Peak benchmark process RSS | **20,300 KiB**, including fixture compilation and mounting. |
 
 ## Build and query your own memory
 
-Replace `/path/to/dataset.jsqnl` with your JSQNL source. The `import` subcommand converts supported datasets to JSQNL, `supervise` produces teacher-supervised JSQNL, and `calibrate` tunes a compiler profile. Ordinary graph queries use the mounted databases.
+Replace `/path/to/dataset.jsqnl` with your JSQNL source. The `import` subcommand atomically converts supported datasets (`simpleqa`, `gsm8k`, `mmmlu`, `bpo`, `deepsearchqa`, `aqua`, `frontierscience`, `wmt24pp`, `longwriter`) to JSQNL, `distill-bamboo` distills self-verified CPU arithmetic methods from GSM8K, `supervise` produces teacher-supervised JSQNL, and `calibrate` tunes a compiler profile.
 
 ```sh
-# Compile a read-only base DB (PreLearning)
+# Compile a read-only LOOPEB04 base DB (PreLearning)
 cargo run --release --bin loope-compile -- build \
-  --output knowledge-256d.loope \
+  --format v4 \
+  --output knowledge-v4.loope \
   --dim 256 \
   /path/to/dataset.jsqnl
+
+# Distill & build a Bamboo-Drip CPU math method DB from GSM8K
+cargo run --release --bin loope-compile -- distill-bamboo \
+  --output bamboo.jsqnl \
+  --gsm8k /path/to/gsm8k_train.jsonl
+cargo run --release --bin loope-compile -- build \
+  --format v4 --output bamboo-v4.loope --dim 256 bamboo.jsqnl
 
 # Dynamically inject into a writable overlay DB (PostLearning / INJECT)
 cargo run --release --bin loope-compile -- inject overlay.loope \
   --dim 256 \
   --title "Note" \
   --body "Knowledge appended to the overlay DB without modifying base DBs." \
-  --cross-link knowledge-256d:0
+  --cross-link knowledge-v4:0
 
 # Query across mounted DBs without Top-K scanning
 cargo run --release --bin loope-compile -- query \
-  --db en:knowledge-256d.loope \
+  --db en:knowledge-v4.loope \
+  --db any:bamboo-v4.loope \
   --overlay overlay.loope \
   --epar 3.5 --gpar 8.0 --lpar 6 \
   "volcano magma"
 
+# Interactive multi-turn REPL (DripSession: Attention-Drip v2 + Bamboo-Drip + Espresso-Drip)
+cargo run --release --bin loope-compile -- chat \
+  --db en:knowledge-v4.loope \
+  --db any:bamboo-v4.loope
+
 # Inspect header metadata on demand
-cargo run --release --bin loope-compile -- info knowledge-256d.loope
+cargo run --release --bin loope-compile -- info knowledge-v4.loope
 
 # Launch Web GUI (pure Rust stdlib HTTP server)
 cargo run --release --bin loope-gui -- --port 8787 \
-  --db en:knowledge-256d.loope \
+  --db en:knowledge-v4.loope \
   --overlay overlay.loope
 ```
 
@@ -148,11 +161,18 @@ cargo run --release --bin loope-gui -- --port 8787 \
 | [`src/learning.rs`](src/learning.rs) | `PreLearning` and `PostLearning` traits |
 | [`src/knowledge.rs`](src/knowledge.rs) | `KnowledgeRecord`, `LoopeDb`, `LoopeCodec`, `cosine_similarity`, `normalize_f32` |
 | [`src/drip.rs`](src/drip.rs) | `AttentionDrip`, `DripStages`, `ReevaluationPolicy`, `emotion_alignment` |
+| [`src/drip_v2.rs`](src/drip_v2.rs) | Attention-Drip v2 (Q/K/V separation, 4-head non-Softmax gate, residual coverage, local `k <= 16` cross-check) |
+| [`src/bamboo_drip.rs`](src/bamboo_drip.rs) | Bamboo-Drip (`@BAMBOO_V1` method DB, pure-Rust safe CPU evaluator, unit slot binding, GSM8K distiller) |
+| [`src/espresso_drip.rs`](src/espresso_drip.rs) | Espresso-Drip (sentence re-vectorization, residual selection, query-order alignment, deterministic synthesis) |
+| [`src/format_v4.rs`](src/format_v4.rs) | `LOOPEB04` 192B self-describing header, unified 6B weighted postings, embedded DI, compact payloads |
+| [`src/learn_opt.rs`](src/learn_opt.rs) | Learning optimizations (head/body split, deterministic stemming, DI-guarded compile-time synonym expansion) |
+| [`src/lexicon.rs`](src/lexicon.rs) | Compact binary lexicon loader for polarity/synonym tables |
+| [`src/polarity.rs`](src/polarity.rs) | DI polarity & negation observation (`--features unidic` optional via [`src/polarity_unidic.rs`](src/polarity_unidic.rs)) |
 | [`src/inference.rs`](src/inference.rs) | `DripVectorState` (fixed `anchor_vector` + evolving `current_vector`), `Inference` |
-| [`src/compiler.rs`](src/compiler.rs) | `LOOPEB03` compiler, on-demand `BinaryGraphDb`, multi-DB `MemoryBank`, `BinaryPreLearner`, `OverlayPostLearner` |
-| [`src/graph_engine.rs`](src/graph_engine.rs) | 2-level ICF routing & non-Top-K multi-DB inference engine (`GraphEngine`) |
-| [`src/safety.rs`](src/safety.rs) | Built-in fail-closed safety gate |
-| [`src/teacher.rs`](src/teacher.rs) | Iterative compiler calibration support (`CompilerProfile`) |
+| [`src/compiler.rs`](src/compiler.rs) | `LOOPEB04` / `LOOPEB03` compiler, on-demand `BinaryGraphDb`, atomic overlay `MemoryBank` with 256-stage mount seal |
+| [`src/graph_engine.rs`](src/graph_engine.rs) | Multi-DB 3-stage Drip inference engine (`GraphEngine`) and multi-turn `DripSession` |
+| [`src/safety.rs`](src/safety.rs) | 256-stage fail-closed interlocked safety gate, `DripGateProof`, and runtime self-check canary |
+| [`src/teacher.rs`](src/teacher.rs) | Iterative compiler calibration & teacher supervision (`CompilerProfile`, `supervise`) |
 
 ## License
 
