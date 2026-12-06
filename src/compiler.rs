@@ -1230,6 +1230,7 @@ impl DiskBacking {
     }
 }
 
+#[derive(Clone)]
 struct MemoryBacking {
     dimensions: usize,
     nodes: Vec<BinaryNode>,
@@ -1864,6 +1865,19 @@ impl BinaryGraphDb {
         Ok(new_id)
     }
 
+    fn clone_editable(&self) -> io::Result<Self> {
+        match &self.backing {
+            DbBacking::Memory(m) => Ok(Self {
+                path: self.path.clone(),
+                backing: DbBacking::Memory(m.clone()),
+            }),
+            DbBacking::Disk(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot inject into read-only disk-backed DB",
+            )),
+        }
+    }
+
     /// 書き込み可能な追加記憶DBを単一の `LOOPEB03` ファイルへアトミック保存する。
     pub fn save(&mut self, out_path: &Path) -> io::Result<()> {
         check_loope_extension(out_path)?;
@@ -2382,13 +2396,15 @@ impl MemoryBank {
     }
 
     /// 既存記憶DBを一切変更せず、追加記憶DBへ新規ノードとクロスリンクを追記・保存する。
+    /// ディスク保存・安全監査・メモリ反映を 1 トランザクションとして扱い、保存失敗時はメモリ側を一切汚さない。
     pub fn inject_into_overlay(&mut self, input: PostLearnInput) -> io::Result<u32> {
         if self.overlay.is_none() {
             self.mount_overlay_memory("overlay")?;
         }
         let (ov_name, path_opt, db, mount_seal) =
             self.overlay.as_mut().expect("overlay initialized");
-        let new_id = db.inject_node(
+        let mut staged = db.clone_editable()?;
+        let new_id = staged.inject_node(
             input.title,
             input.body,
             input.prompt,
@@ -2396,11 +2412,13 @@ impl MemoryBank {
             &input.local_links,
             input.cross_links,
         )?;
-        // 追記後のオーバーレイ状態に対して Mount シールを再監査・更新する
-        *mount_seal = audit_and_seal_db_for_mount(ov_name, db)?;
+        // 追記後のステージ状態に対して Mount シールを再監査し、ディスク保存まで成功してから一括コミットする
+        let new_seal = audit_and_seal_db_for_mount(ov_name, &staged)?;
         if let Some(path) = path_opt.as_ref() {
-            db.save(path)?;
+            staged.save(path)?;
         }
+        *db = staged;
+        *mount_seal = new_seal;
         Ok(new_id)
     }
 
@@ -5600,7 +5618,13 @@ pub fn collect_source_items_limited(
         let reader = BufReader::with_capacity(1024 * 1024, file);
         let mut seq = 0_u64;
         let mut seen = HashSet::<u64>::new();
-        for line in reader.lines().map_while(Result::ok) {
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            let line = line_res.map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("{}: line {}: {e}", path.display(), line_idx + 1),
+                )
+            })?;
             if limit.is_some_and(|m| out.len() >= m) {
                 break;
             }
@@ -5612,6 +5636,20 @@ pub fn collect_source_items_limited(
             let Ok(row) = serde_json::from_str::<FastJsqnlRow>(trimmed) else {
                 continue;
             };
+            // `build` と共通の structured (title/prompt/body/supervised_v1) 変換を先に適用し、
+            // `import` で生成した JSQNL を `supervise` / `calibrate` でも取りこぼさないようにする。
+            if let Some((item, _emotion_override, _quality)) =
+                fast_row_to_structured_item(&row, seq)
+            {
+                if skip_disambiguation && is_disambiguation_article(&item.title, "", &item.body) {
+                    continue;
+                }
+                let h = fnv1a_bytes(format!("{}\0{}", item.title, item.body).as_bytes());
+                if seen.insert(h) {
+                    out.push(item);
+                }
+                continue;
+            }
             if skip_disambiguation && is_disambiguation_fast_row(&row) {
                 continue;
             }
@@ -5713,6 +5751,47 @@ struct DialoguePayloadRef {
     chosen: Option<String>,
 }
 
+/// `build`（`stage_jsqnl_parallel`）と `supervise` / `calibrate`（`collect_source_items_from_path`）で
+/// 共通利用する `title` / `prompt` / `body` / `supervised_v1` 行の `SourceItem` 変換器。
+fn fast_row_to_structured_item(
+    row: &FastJsqnlRow,
+    seq_id: u64,
+) -> Option<(SourceItem, Option<u16>, Option<u8>)> {
+    if !(row.supervised_v1 || ((row.title.is_some() || row.prompt.is_some()) && row.body.is_some())) {
+        return None;
+    }
+    let mut entity_keys = row.entity_keys.clone().unwrap_or_default();
+    if let Some(cat) = row
+        .category
+        .as_deref()
+        .or(row.supervised_category.as_deref())
+        && !cat.trim().is_empty()
+    {
+        entity_keys.push(format!("cat:{}", cat.trim()));
+    }
+    let mut link_keys = row.link_keys.clone().unwrap_or_default();
+    if let Some(concepts) = &row.concepts {
+        for c in concepts {
+            let ct = c.trim();
+            if !ct.is_empty() {
+                entity_keys.push(format!("sup_concept:{ct}"));
+                link_keys.push(ct.to_string());
+            }
+        }
+    }
+    let item = SourceItem {
+        external_id: row.external_id.unwrap_or(seq_id),
+        kind: row.kind.unwrap_or(NodeKind::Concept),
+        title: row.title.clone().unwrap_or_default(),
+        body: row.body.clone().unwrap_or_default(),
+        prompt: row.prompt.clone().unwrap_or_default(),
+        entity_keys,
+        link_keys,
+        sequence_group: row.sequence_group.clone(),
+    };
+    Some((item, row.emotion_milli, row.quality))
+}
+
 fn stage_jsqnl_parallel(
     path: &Path,
     limit: Option<usize>,
@@ -5774,60 +5853,17 @@ fn stage_jsqnl_parallel(
                         let Ok(row) = serde_json::from_str::<FastJsqnlRow>(line) else {
                             continue;
                         };
-                        if row.supervised_v1
-                            || ((row.title.is_some() || row.prompt.is_some()) && row.body.is_some())
+                        if let Some((item, emotion_override, quality)) =
+                            fast_row_to_structured_item(&row, *seq_id)
                         {
-                            if row.supervised_v1 && row.quality.unwrap_or(3) < min_quality {
+                            if row.supervised_v1 && quality.unwrap_or(3) < min_quality {
                                 local_skipped += 1;
                                 continue;
                             }
-                            let mut entity_keys = row.entity_keys.unwrap_or_default();
-                            if let Some(cat) = row
-                                .category
-                                .as_deref()
-                                .or(row.supervised_category.as_deref())
-                                && !cat.trim().is_empty()
-                            {
-                                entity_keys.push(format!("cat:{}", cat.trim()));
-                            }
-                            let mut concept_tail = String::new();
-                            if let Some(concepts) = &row.concepts {
-                                for c in concepts {
-                                    let ct = c.trim();
-                                    if !ct.is_empty() {
-                                        entity_keys.push(format!("sup_concept:{ct}"));
-                                        if !concept_tail.is_empty() {
-                                            concept_tail.push(' ');
-                                        }
-                                        concept_tail.push_str(ct);
-                                    }
-                                }
-                            }
-                            let body = row.body.unwrap_or_default();
-                            let title = row.title.unwrap_or_default();
-                            let prompt = row.prompt.unwrap_or_default();
-                            let mut link_keys = row.link_keys.unwrap_or_default();
-                            if !concept_tail.is_empty() {
-                                for c in row.concepts.unwrap_or_default() {
-                                    if !c.trim().is_empty() {
-                                        link_keys.push(c);
-                                    }
-                                }
-                            }
-                            let item = SourceItem {
-                                external_id: row.external_id.unwrap_or(*seq_id),
-                                kind: row.kind.unwrap_or(NodeKind::Concept),
-                                title,
-                                body,
-                                prompt,
-                                entity_keys,
-                                link_keys,
-                                sequence_group: row.sequence_group,
-                            };
                             match prepare_source_item_with_profile(
                                 item,
                                 max_feats,
-                                row.emotion_milli,
+                                emotion_override,
                                 profile_ref,
                                 learn_opt_ref,
                                 syn_ref,

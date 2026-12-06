@@ -1468,3 +1468,204 @@ fn bamboo_and_espresso_drip_three_stage_pipeline_end_to_end() {
     fs::remove_file(&bamboo_path).unwrap();
     fs::remove_file(&know_path).unwrap();
 }
+
+#[test]
+fn regression_import_atomicity_utf8_errors_supervise_parity_overlay_rollback_and_chat_validation() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_loope-compile");
+    let dir = std::env::temp_dir().join(format!(
+        "loope_reg5_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. import 失敗時の既存出力保護（存在しない入力を指定しても既存出力を壊さない）
+    let out_jsqnl = dir.join("existing.jsqnl");
+    let sentinel = "ORIGINAL_OUTPUT_MUST_SURVIVE\n";
+    fs::write(&out_jsqnl, sentinel).unwrap();
+    let bad_in = dir.join("missing_input.jsonl");
+    let st_missing = Command::new(bin)
+        .args([
+            "import",
+            "--format",
+            "gsm8k",
+            "--output",
+            out_jsqnl.to_str().unwrap(),
+            bad_in.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!st_missing.status.success(), "missing input must fail");
+    assert_eq!(
+        fs::read_to_string(&out_jsqnl).unwrap(),
+        sentinel,
+        "existing output must not be truncated on import failure"
+    );
+
+    // 2. JSONL 読み込みエラー通知（正常行 → 不正 UTF-8 行 → 正常行 で非 0 終了＋行番号通知＋既存出力保護）
+    let bad_utf8_in = dir.join("bad_utf8.jsonl");
+    let mut raw = Vec::new();
+    raw.extend_from_slice(br#"{"question":"Q1?","answer":"A1 #### 1"}"#);
+    raw.push(b'\n');
+    raw.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    raw.extend_from_slice(br#"{"question":"Q2?","answer":"A2 #### 2"}"#);
+    raw.push(b'\n');
+    fs::write(&bad_utf8_in, &raw).unwrap();
+    let st_utf8 = Command::new(bin)
+        .args([
+            "import",
+            "--format",
+            "gsm8k",
+            "--output",
+            out_jsqnl.to_str().unwrap(),
+            bad_utf8_in.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!st_utf8.status.success(), "invalid UTF-8 JSONL must fail");
+    let stderr_utf8 = String::from_utf8_lossy(&st_utf8.stderr);
+    assert!(
+        stderr_utf8.contains("line 2"),
+        "expected line number in stderr, got: {stderr_utf8}"
+    );
+    assert_eq!(
+        fs::read_to_string(&out_jsqnl).unwrap(),
+        sentinel,
+        "existing output must remain intact when JSONL read fails mid-file"
+    );
+
+    // 3. import と supervise（collect_source_items_limited）および build の入力形式一致
+    let good_gsm8k = dir.join("good_gsm8k.jsonl");
+    fs::write(
+        &good_gsm8k,
+        "{\"question\":\"If Alice buys 3 apples at 2 dollars each, how much?\",\"answer\":\"3 * 2 = 6 #### 6\"}\n",
+    )
+    .unwrap();
+    let imported_jsqnl = dir.join("imported.jsqnl");
+    let st_ok = Command::new(bin)
+        .args([
+            "import",
+            "--format",
+            "gsm8k",
+            "--output",
+            imported_jsqnl.to_str().unwrap(),
+            good_gsm8k.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st_ok.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&st_ok.stderr)
+    );
+    let mut supervised_items = Vec::new();
+    loope::compiler::collect_source_items_limited(&imported_jsqnl, None, true, &mut supervised_items)
+        .unwrap();
+    assert_eq!(
+        supervised_items.len(),
+        1,
+        "supervise/teacher reader must see the exact 1 item produced by import"
+    );
+    let built_db = dir.join("built.loope");
+    let build_rep = loope::compiler::compile_paths_to_binary_with_profile(
+        &[imported_jsqnl.as_path()],
+        &built_db,
+        CompileOptions {
+            dimensions: 256,
+            format_v4: true,
+            min_quality: 1,
+            ..CompileOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(build_rep.nodes, 1);
+
+    // 4. overlay 保存失敗時の巻き戻し（保存先親ディレクトリ不在時に MemoryBank ノード数が 0→1 に汚染されない）
+    let mut bank = MemoryBank::with_dimensions(256).unwrap();
+    let missing_dir = dir.join("does_not_exist");
+    let missing_overlay = missing_dir.join("overlay.loope");
+    bank.mount_overlay_file("overlay", &missing_overlay).unwrap();
+    let err = bank.inject_into_overlay(PostLearnInput {
+        title: "rollback test".into(),
+        body: "must not remain in memory when save fails".into(),
+        prompt: String::new(),
+        kind: NodeKind::Injected,
+        local_links: Vec::new(),
+        cross_links: Vec::new(),
+    });
+    assert!(err.is_err(), "saving into nonexistent directory must error");
+    let ov_nodes_after_fail = bank
+        .summary()
+        .into_iter()
+        .find(|m| m.role == loope::compiler::MountRole::Overlay)
+        .map(|m| m.nodes)
+        .unwrap_or(999);
+    assert_eq!(
+        ov_nodes_after_fail, 0,
+        "overlay node count must stay 0 after failed save"
+    );
+    // ディレクトリ作成後に再試行すると重複なく 1 件だけ登録される
+    fs::create_dir_all(&missing_dir).unwrap();
+    bank.inject_into_overlay(PostLearnInput {
+        title: "rollback test".into(),
+        body: "succeeds cleanly on retry".into(),
+        prompt: String::new(),
+        kind: NodeKind::Injected,
+        local_links: Vec::new(),
+        cross_links: Vec::new(),
+    })
+    .unwrap();
+    let ov_nodes_after_retry = bank
+        .summary()
+        .into_iter()
+        .find(|m| m.role == loope::compiler::MountRole::Overlay)
+        .map(|m| m.nodes)
+        .unwrap_or(999);
+    assert_eq!(ov_nodes_after_retry, 1);
+
+    // 5. chat のパラメータ検証（--epar -1 / --threshold 2.5 が query と同様に即エラー終了する）
+    let st_chat_epar = Command::new(bin)
+        .args([
+            "chat",
+            "--db",
+            built_db.to_str().unwrap(),
+            "--epar",
+            "-1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!st_chat_epar.status.success(), "chat --epar -1 must fail");
+    assert!(
+        String::from_utf8_lossy(&st_chat_epar.stderr).contains("--epar"),
+        "expected --epar error, got: {}",
+        String::from_utf8_lossy(&st_chat_epar.stderr)
+    );
+
+    let st_chat_thr = Command::new(bin)
+        .args([
+            "chat",
+            "--db",
+            built_db.to_str().unwrap(),
+            "--threshold",
+            "2.5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !st_chat_thr.status.success(),
+        "chat --threshold 2.5 must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&st_chat_thr.stderr).contains("--threshold"),
+        "expected --threshold error, got: {}",
+        String::from_utf8_lossy(&st_chat_thr.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

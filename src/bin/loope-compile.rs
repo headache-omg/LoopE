@@ -195,8 +195,7 @@ fn cmd_build(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    use std::fs::{self, File};
-    use std::io::{BufRead, BufReader, BufWriter, Write};
+    use std::fs;
 
     let mut format: Option<String> = None;
     let mut output: Option<String> = None;
@@ -222,7 +221,62 @@ fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let output = output.ok_or("missing --output OUT.jsqnl")?;
     let input = input.ok_or("missing INPUT file")?;
 
-    let mut writer = BufWriter::new(File::create(&output)?);
+    // 入力を開く前に既存出力を切り詰めないよう、同一ディレクトリの一時ファイルへ書いてから
+    // 変換・flush 完了後にだけアトミック置換する（エラー時は一時ファイルを掃除し既存出力を保護）。
+    let output_path = PathBuf::from(&output);
+    let tmp_path = make_atomic_temp_path(&output_path, "import");
+    let write_res = run_import_mit_to_file(&format, &input, &tmp_path);
+    let written = match write_res {
+        Ok(n) => {
+            if let Err(e) = fs::rename(&tmp_path, &output_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+            n
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    let summary = serde_json::json!({
+        "format": format,
+        "input": input,
+        "output": output,
+        "records": written,
+    });
+    serde_json::to_writer_pretty(io::stdout().lock(), &summary)?;
+    println!();
+    Ok(())
+}
+
+fn make_atomic_temp_path(target: &Path, tag: &str) -> PathBuf {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    parent.join(format!(".{fname}.{tag}.{pid}.{seq}.tmp"))
+}
+
+fn run_import_mit_to_file(
+    format: &str,
+    input: &str,
+    tmp_path: &Path,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    use std::fs::{self, File};
+    use std::io::{BufRead, BufReader, BufWriter, Write};
+
+    // 入力ファイルの存在・可読性を先に検証してから一時出力ファイルを作成する
+    let _probe = File::open(input)?;
+    let mut writer = BufWriter::new(File::create(tmp_path)?);
     writeln!(writer, "-- JSQNL: 1")?;
     writeln!(
         writer,
@@ -230,7 +284,7 @@ fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let mut written = 0_u64;
-    match format.as_str() {
+    match format {
         "simpleqa" => {
             let content = fs::read_to_string(&input)?;
             let rows = parse_csv_rows(&content);
@@ -307,8 +361,11 @@ fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "gsm8k" => {
-            let reader = BufReader::new(File::open(&input)?);
-            for (idx, line) in reader.lines().map_while(Result::ok).enumerate() {
+            let reader = BufReader::new(File::open(input)?);
+            for (idx, line_res) in reader.lines().enumerate() {
+                let line = line_res.map_err(|e| {
+                    format!("{input}: line {}: failed to read JSONL line: {e}", idx + 1)
+                })?;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -416,8 +473,11 @@ fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "aqua" => {
-            let reader = BufReader::new(File::open(&input)?);
-            for (idx, line) in reader.lines().map_while(Result::ok).enumerate() {
+            let reader = BufReader::new(File::open(input)?);
+            for (idx, line_res) in reader.lines().enumerate() {
+                let line = line_res.map_err(|e| {
+                    format!("{input}: line {}: failed to read JSONL line: {e}", idx + 1)
+                })?;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -462,8 +522,11 @@ fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "frontierscience" => {
-            let reader = BufReader::new(File::open(&input)?);
-            for (idx, line) in reader.lines().map_while(Result::ok).enumerate() {
+            let reader = BufReader::new(File::open(input)?);
+            for (idx, line_res) in reader.lines().enumerate() {
+                let line = line_res.map_err(|e| {
+                    format!("{input}: line {}: failed to read JSONL line: {e}", idx + 1)
+                })?;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -504,8 +567,11 @@ fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "wmt24pp" => {
-            let reader = BufReader::new(File::open(&input)?);
-            for (idx, line) in reader.lines().map_while(Result::ok).enumerate() {
+            let reader = BufReader::new(File::open(input)?);
+            for (idx, line_res) in reader.lines().enumerate() {
+                let line = line_res.map_err(|e| {
+                    format!("{input}: line {}: failed to read JSONL line: {e}", idx + 1)
+                })?;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -556,8 +622,11 @@ fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "longwriter" => {
-            let reader = BufReader::new(File::open(&input)?);
-            for (idx, line) in reader.lines().map_while(Result::ok).enumerate() {
+            let reader = BufReader::new(File::open(input)?);
+            for (idx, line_res) in reader.lines().enumerate() {
+                let line = line_res.map_err(|e| {
+                    format!("{input}: line {}: failed to read JSONL line: {e}", idx + 1)
+                })?;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -608,16 +677,7 @@ fn cmd_import_mit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         other => return Err(format!("unsupported --format: {other}").into()),
     }
     writer.flush()?;
-
-    let summary = serde_json::json!({
-        "format": format,
-        "input": input,
-        "output": output,
-        "records": written,
-    });
-    serde_json::to_writer_pretty(io::stdout().lock(), &summary)?;
-    println!();
-    Ok(())
+    Ok(written)
 }
 
 fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
@@ -1037,8 +1097,41 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mount_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
+    let (params, lpar, config) =
+        build_validated_query_runtime(epar_val, gpar_val, &lpar_str, max_hops, threshold)?;
+
+    let outcome = GraphEngine::new(&bank).run(&query, &lpar, params, config);
+    let out = serde_json::json!({
+        "mount_ms": mount_ms,
+        "dimensions": bank.dimensions(),
+        "mounted": bank.summary(),
+        "query": query,
+        "outcome": outcome,
+    });
+    serde_json::to_writer_pretty(io::stdout().lock(), &out)?;
+    println!();
+    Ok(())
+}
+
+fn build_validated_query_runtime(
+    epar_val: f64,
+    gpar_val: f64,
+    lpar_str: &str,
+    max_hops: usize,
+    threshold: f32,
+) -> Result<
+    (
+        loope::parameters::JudgmentParameters,
+        LPar,
+        GraphQueryConfig,
+    ),
+    Box<dyn std::error::Error>,
+> {
     if !epar_val.is_finite() || !(0.0..=10.0).contains(&epar_val) {
         return Err(format!("--epar must be in 0.0..=10.0, got {epar_val}").into());
+    }
+    if !gpar_val.is_finite() {
+        return Err(format!("--gpar must be finite, got {gpar_val}").into());
     }
     if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
         return Err(format!("--threshold must be in 0.0..=1.0, got {threshold}").into());
@@ -1055,18 +1148,7 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         },
         ..GraphQueryConfig::default()
     };
-
-    let outcome = GraphEngine::new(&bank).run(&query, &lpar, params, config);
-    let out = serde_json::json!({
-        "mount_ms": mount_ms,
-        "dimensions": bank.dimensions(),
-        "mounted": bank.summary(),
-        "query": query,
-        "outcome": outcome,
-    });
-    serde_json::to_writer_pretty(io::stdout().lock(), &out)?;
-    println!();
-    Ok(())
+    Ok((params, lpar, config))
 }
 
 fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1119,6 +1201,9 @@ fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if base_paths.is_empty() && overlay_path.is_none() {
         return Err("provide at least one --db BASE.loope or --overlay OVERLAY.loope".into());
     }
+    // DB マウント前に --epar / --gpar / --lpar / --threshold を query と同一基準で厳格検証する
+    let (params, lpar, config) =
+        build_validated_query_runtime(epar_val, gpar_val, &lpar_str, max_hops, threshold)?;
 
     let t_open = Instant::now();
     let mut bank = MemoryBank::default();
@@ -1147,19 +1232,6 @@ fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         bank.mount_overlay_file(name, path)?;
     }
     let mount_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-
-    let emotion_milli = (epar_val * 1000.0).round() as u16;
-    let params = make_parameters(emotion_milli, gpar_val)?;
-    let lpar: LPar = lpar_str.parse()?;
-    let config = GraphQueryConfig {
-        max_hops,
-        policy: ReevaluationPolicy {
-            min_similarity_threshold: threshold,
-            max_anchor_weight: 0.75,
-            style_weight: 0.25,
-        },
-        ..GraphQueryConfig::default()
-    };
 
     eprintln!(
         "LoopE Interactive Chat (Attention-Drip v2 + Bamboo-Drip + Espresso-Drip) | {} DBs mounted in {:.2}ms | commands: /reset, /exit",
