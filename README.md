@@ -46,16 +46,15 @@ flowchart TD
 
 - **Shared vector dimension `D`**: All mounted databases share a configurable unquantized `f32` vector resolution `D` (default `256D`, any positive integer) rather than concatenating dimensions per asset.
 - **Multi-DB Mounting (Base Memory + Overlay Memory)**:
-  - **Base DB (`PreLearning`)**: Read-only `LOOPEB03` binaries (backward-compatible with `LOOPEB02`) pre-compiled from `.jsqnl` sources. Startup reads only a compact header and pivot table; nodes, vectors, category centroids, edges, indices, and payloads are fetched on demand.
-  - **2-Level Category Partitioning & ICF Pre-Routing**: Nodes are physically grouped into contiguous `[node_start, node_end)` ranges per major/minor category. Queries pre-route via Inverse Category Frequency (ICF) and category centroids, immediately returning `Break` when evidence is insufficient.
+  - **Base DB (`PreLearning`)**: Read-only `LOOPEB04` / `LOOPEB03` binaries (backward-compatible with `LOOPEB02`) pre-compiled from `.jsqnl` sources. `LOOPEB04` adds a 192B self-describing header, unified 6B weighted postings, adjacent `[Key|Value]` vectors, balanced category caps (`<= 8,192`), and embedded DI polarity metadata while staying fully on-demand.
+  - **2-Level Category Partitioning & Per-DB ICF Routing**: Guarantees independent denominators and category quotas per mounted DB so coarse DBs never starve fine-grained DBs, returning `Break` immediately when evidence is insufficient.
   - **Language-Tagged Mounts**: Mount multilingual DBs simultaneously via `--db ja:PATH` / `--db en:PATH` with automatic query-language routing.
   - **Overlay DB (`PostLearning` / `INJECT`)**: Lightweight writable `.loope` overlay that appends new nodes and cross-links immediately without modifying read-only base DBs.
-- **Non-Top-K Graph Traversal (`GraphEngine`)**:
-  1. Locate entry candidates via `O(log M)` feature-index lookup and 2-level ICF routing across mounted DBs.
-  2. Iterate `DripStages` within the `L-par` budget, traversing only partition-local relation edges, physical locality windows, and overlay cross-links.
-  3. Re-evaluate candidates against a fixed `anchor_vector` and evolving `current_vector` using `G-par` (topic stickiness) and `E-par` (expressive energy) to choose `Emit`, `Finish`, or `Break`.
-  4. Lazy-seek text payloads from disk only for emitted nodes.
-- **Built-in Safety Gate**: Includes a built-in fail-closed safety gate integrated across inference, compilation, and injection paths.
+- **3-Stage Drip Pipeline (`GraphEngine` / `DripSession`)**:
+  1. **Attention-Drip v2**: Q/K/V separation, structured 4-head non-Softmax gate (topic / intent / DI polarity / `E-par`), local `k <= 16` candidate cross-check, and residual-coverage multi-hop traversal across heterogeneous DBs in milliseconds.
+  2. **Bamboo-Drip**: Binds numbers and unit hints from queries into `@BAMBOO_V1` method nodes and executes exact CPU arithmetic + step-by-step explanations (fail-closed `Break` when required slots are missing). Includes `loope-compile distill-bamboo` for self-verified distillation from GSM8K.
+  3. **Espresso-Drip**: Re-vectorizes narrowed multi-node evidence at sentence level for residual selection, deduplication, query-order alignment, and deterministic synthesis.
+- **256-Stage Fail-Closed Interlocked Safety Gate**: Enforced end-to-end across `Compile`, `Inject`, `Mount`, `Query`, `DripV2`, `Bamboo`, `Espresso`, and `Emit` with chained cryptographic proofs (`DripGateProof`) and a runtime integrity canary.
 
 ## How it relates to other approaches
 

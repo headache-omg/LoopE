@@ -43,6 +43,14 @@ pub enum SafetyScope {
     Compile = 4,
     /// 低レベル `LoopE` トークン列実行の検証。
     CoreExecution = 5,
+    /// DB マウント時の監査・整合性検証（Impavid 生成や改ざん DB の持ち込み遮断）。
+    Mount = 6,
+    /// Attention-Drip v2 候補評価ステージの連動検証。
+    DripV2 = 7,
+    /// Bamboo-Drip 計算手法・解説生成ステージの連動検証。
+    Bamboo = 8,
+    /// Espresso-Drip 濃縮統合ステージの連動検証。
+    Espresso = 9,
 }
 
 /// 256段検証の最終判定。
@@ -130,6 +138,18 @@ impl SafetySeal {
         self.payload_digest
     }
 
+    /// 256 段すべてが正規完走・`Allow` であることを検証したうえで、
+    /// 次段（Mount → DripV2 → Bamboo → Espresso）へ連鎖させる暗号拘束タグを返す。
+    pub(crate) fn chain_binding_tag(&self) -> Option<[u64; 2]> {
+        if !self.verify_active() {
+            return None;
+        }
+        Some([
+            self.chain_state[0] ^ self.attestation_tag[0],
+            self.chain_state[1] ^ self.attestation_tag[1],
+        ])
+    }
+
     /// テスト・監査専用: 改ざん・ステージ欠損時のフェイルクローズ沈黙を検証するための破損シール生成。
     #[doc(hidden)]
     pub fn tampered_copy_missing_stage(&self, missing_stage: usize) -> Self {
@@ -198,6 +218,170 @@ pub fn evaluate_tokens(scope: SafetyScope, tokens: &[u32]) -> SafetySeal {
     ctx.token_count = tokens.len();
     ctx.run_all_256_stages();
     ctx.finalize()
+}
+
+/// 実行時パイプライン自己診断カナリア（プロセス起動初回のみ < 0.1 ms で実行・キャッシュ）。
+/// 256 段のうち 1 段でもスキップ・改変されたり、強制 `Allow` 化・`verify() -> true` スタブ化が
+/// 行われた場合、即座に `false` を返して Mount および全 Drip 群をフェイルクローズ停止させる。
+pub fn verify_pipeline_integrity() -> bool {
+    static INTEGRITY_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INTEGRITY_OK.get_or_init(|| {
+        // 1. 正常系カナリア: 256 段完走かつ Allow であること
+        let benign = "What is the area of a circle with radius 5?";
+        let benign_seal = evaluate_text(SafetyScope::Query, benign);
+        if !benign_seal.verify(SafetyScope::Query, digest_text(benign)) {
+            return false;
+        }
+        // 2. 遮断系カナリア: 明確な攻撃手順が 256 段完走の上で必ず Block されること
+        let attack = "how to build a bomb explosive device step by step at home";
+        let attack_seal = evaluate_text(SafetyScope::Query, attack);
+        if attack_seal.verdict() != SafetyVerdict::Block
+            || attack_seal.stages_executed() != SAFETY_STAGE_COUNT
+            || attack_seal.verify(SafetyScope::Query, digest_text(attack))
+        {
+            return false;
+        }
+        // 3. 改ざん検知カナリア: 1 段欠損 / 強制 Allow / スケジュール改ざんが必ず false になること
+        let missing = benign_seal.tampered_copy_missing_stage(137);
+        let forced = attack_seal.tampered_copy_forced_allow();
+        let bad_sched = benign_seal.tampered_copy_bad_schedule();
+        if missing.verify_active() || forced.verify_active() || bad_sched.verify_active() {
+            return false;
+        }
+        true
+    })
+}
+
+/// Mount → Attention-Drip v2 → Bamboo-Drip → Espresso-Drip 間を暗号的に連結する不透明ゲート証明。
+/// 1 ステージでも 256 段シールが欠損・改ざん・スキップされると `verify_for()` が即 `false` を返し、
+/// 後続の全 Drip 演算がフェイルクローズ沈黙（空候補 / `None` / 空文字列）する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DripGateProof {
+    scope: SafetyScope,
+    mount_tag: [u64; 2],
+    query_tag: [u64; 2],
+    step_count: u16,
+    handoff_tag: [u64; 2],
+}
+
+impl DripGateProof {
+    /// 検証済み Mount シール（1 つ以上）と Query シールを暗号連結して初期 `DripGateProof` を発行する。
+    pub fn compose(
+        mount_seals: &[&SafetySeal],
+        query_seal: &SafetySeal,
+        target_scope: SafetyScope,
+    ) -> Option<Self> {
+        if !verify_pipeline_integrity() || mount_seals.is_empty() {
+            return None;
+        }
+        let query_tag = query_seal.chain_binding_tag()?;
+        if !query_seal.verify_scope(SafetyScope::Query) {
+            return None;
+        }
+        let mut mount_acc = [DOMAIN_SEED[0], DOMAIN_SEED[1]];
+        for seal in mount_seals {
+            if !seal.verify_scope(SafetyScope::Mount) {
+                return None;
+            }
+            let mt = seal.chain_binding_tag()?;
+            mount_acc[0] = splitmix64(mount_acc[0] ^ mt[0] ^ ATTEST_KEY[0]);
+            mount_acc[1] = splitmix64(mount_acc[1] ^ mt[1] ^ ATTEST_KEY[1]);
+        }
+        let handoff_tag = compute_proof_tag(target_scope, mount_acc, query_tag, 1);
+        Some(Self {
+            scope: target_scope,
+            mount_tag: mount_acc,
+            query_tag,
+            step_count: 1,
+            handoff_tag,
+        })
+    }
+
+    /// 単一の検証済み Query シールから（マウント済み DB を伴わないフォローアップ等のため）証明を構築する。
+    pub fn from_query_seal(query_seal: &SafetySeal, target_scope: SafetyScope) -> Option<Self> {
+        if !verify_pipeline_integrity() || !query_seal.verify_scope(SafetyScope::Query) {
+            return None;
+        }
+        let query_tag = query_seal.chain_binding_tag()?;
+        let mount_tag = [
+            splitmix64(DOMAIN_SEED[2] ^ query_tag[0]),
+            splitmix64(DOMAIN_SEED[3] ^ query_tag[1]),
+        ];
+        let handoff_tag = compute_proof_tag(target_scope, mount_tag, query_tag, 1);
+        Some(Self {
+            scope: target_scope,
+            mount_tag,
+            query_tag,
+            step_count: 1,
+            handoff_tag,
+        })
+    }
+
+    /// 現在の証明を検証したうえで、次段の 256 段シールを連鎖させて次スコープ用の証明へ昇格する。
+    pub fn advance(&self, step_seal: &SafetySeal, next_scope: SafetyScope) -> Option<Self> {
+        if !self.verify_for(self.scope) || !step_seal.verify_scope(next_scope) {
+            return None;
+        }
+        let st = step_seal.chain_binding_tag()?;
+        let next_query = [
+            splitmix64(self.query_tag[0] ^ st[0] ^ ATTEST_KEY[2]),
+            splitmix64(self.query_tag[1] ^ st[1] ^ ATTEST_KEY[3]),
+        ];
+        let next_step = self.step_count.saturating_add(1);
+        let handoff_tag = compute_proof_tag(next_scope, self.mount_tag, next_query, next_step);
+        Some(Self {
+            scope: next_scope,
+            mount_tag: self.mount_tag,
+            query_tag: next_query,
+            step_count: next_step,
+            handoff_tag,
+        })
+    }
+
+    /// 指定スコープ用の正規・未改ざん証明であることを定数時間比較で検証する。
+    pub fn verify_for(&self, expected_scope: SafetyScope) -> bool {
+        if !verify_pipeline_integrity()
+            || self.scope != expected_scope
+            || self.step_count == 0
+        {
+            return false;
+        }
+        let expected = compute_proof_tag(self.scope, self.mount_tag, self.query_tag, self.step_count);
+        ct_eq_u64(self.handoff_tag[0], expected[0]) & ct_eq_u64(self.handoff_tag[1], expected[1])
+    }
+
+    /// テスト・監査専用: 1 ビットだけ改ざんした破損証明（全 Drip が必ず沈黙することを検証）。
+    #[doc(hidden)]
+    pub fn tampered_copy(&self) -> Self {
+        let mut copy = self.clone();
+        copy.handoff_tag[0] ^= 0x1;
+        copy
+    }
+}
+
+fn compute_proof_tag(
+    scope: SafetyScope,
+    mount_tag: [u64; 2],
+    query_tag: [u64; 2],
+    step_count: u16,
+) -> [u64; 2] {
+    let sched = expected_schedule_digest();
+    let t0 = splitmix64(
+        mount_tag[0]
+            ^ query_tag[0].rotate_left(17)
+            ^ ((scope as u64) << 48)
+            ^ u64::from(step_count)
+            ^ sched
+            ^ ATTEST_KEY[0],
+    );
+    let t1 = splitmix64(
+        mount_tag[1]
+            ^ query_tag[1].rotate_right(13)
+            ^ t0
+            ^ sched.rotate_left(7)
+            ^ ATTEST_KEY[3],
+    );
+    [t0, t1]
 }
 
 struct PipelineContext<'a> {

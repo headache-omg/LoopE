@@ -24,11 +24,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cmd {
         "build" => cmd_build(&args[1..]),
+        "distill-bamboo" => cmd_distill_bamboo(&args[1..]),
         "import" | "import-mit" => cmd_import_mit(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
         "supervise" => cmd_supervise(&args[1..]),
         "inject" => cmd_inject(&args[1..]),
         "query" => cmd_query(&args[1..]),
+        "chat" => cmd_chat(&args[1..]),
         "info" => cmd_info(&args[1..]),
         _ => {
             print_usage();
@@ -40,14 +42,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn print_usage() {
     eprintln!(
         "usage:\n  \
-         loope-compile build --output OUT.loope [--profile PROFILE.json] [--dim 256] [--limit N] [--min-quality 2] [--max-edges 8] [--keep-disambiguation] <INPUT1> [INPUT2 ...]\n  \
+         loope-compile build --output OUT.loope [--format v3|v4] [--profile PROFILE.json] [--dim 256] [--limit N] [--min-quality 2] [--max-edges 8] [--keep-disambiguation] <INPUT1> [INPUT2 ...]\n  \
+         loope-compile distill-bamboo --output OUT.jsqnl [--gsm8k PATH.jsonl] [--no-seed] [--limit N]\n  \
          loope-compile import --format simpleqa|gsm8k|mmmlu|bpo|deepsearchqa|aqua|frontierscience|wmt24pp|longwriter --output OUT.jsqnl <INPUT>\n  \
          loope-compile calibrate --output OUT.loope --profile PROFILE.json [--dim 256] [--rounds 3] [--samples 24] [--eval-queries 12] [--lang auto|ja|en] [--model openai/gpt-oss-20b] [--endpoint 127.0.0.1:1234] [--limit N] <INPUT1> [INPUT2 ...]\n  \
          loope-compile supervise --supervised-jsqnl TEACHER.jsqnl [--output OUT.loope] [--dim 256] [--model openai/gpt-oss-20b] [--endpoint 127.0.0.1:1234] [--limit N] [--concurrency 2] [--min-quality 2] <INPUT1> [INPUT2 ...]\n  \
          loope-compile inject <OVERLAY.loope> [--dim 256] --title TITLE --body BODY [--prompt TEXT] [--kind concept|dialogue|injected] [--link NODE_ID] [--cross-link DB:NODE_ID]\n  \
          loope-compile query [--db [ja:|en:]BASE.loope ...] [--overlay OVERLAY.loope] [--epar 3.5] [--gpar 8.0] [--lpar 6] [--hops 4] [--threshold 0.25] <QUERY>\n  \
+         loope-compile chat [--db [ja:|en:]BASE.loope ...] [--overlay OVERLAY.loope] [--epar 3.5] [--gpar 8.0] [--lpar 6] [--hops 4] [--threshold 0.25]\n  \
          loope-compile info <DB.loope>"
     );
+}
+
+fn cmd_distill_bamboo(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut output: Option<PathBuf> = None;
+    let mut gsm8k: Option<PathBuf> = None;
+    let mut include_seed = true;
+    let mut limit: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" | "-o" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("missing --output")?));
+            }
+            "--gsm8k" => {
+                i += 1;
+                gsm8k = Some(PathBuf::from(args.get(i).ok_or("missing --gsm8k")?));
+            }
+            "--no-seed" => include_seed = false,
+            "--limit" => {
+                i += 1;
+                limit = Some(args.get(i).ok_or("missing --limit")?.parse()?);
+            }
+            other => {
+                if gsm8k.is_none() {
+                    gsm8k = Some(PathBuf::from(other));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let output = output.ok_or("missing --output OUT.jsqnl")?;
+    let t0 = Instant::now();
+    let report = loope::bamboo_drip::build_bamboo_jsqnl(
+        gsm8k.as_deref(),
+        &output,
+        include_seed,
+        limit,
+    )?;
+    let summary = serde_json::json!({
+        "output": output.display().to_string(),
+        "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
+        "report": report,
+    });
+    serde_json::to_writer_pretty(io::stdout().lock(), &summary)?;
+    println!();
+    Ok(())
 }
 
 fn cmd_build(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -92,6 +145,15 @@ fn cmd_build(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--keep-disambiguation" => {
                 options.skip_disambiguation = false;
+            }
+            "--format" => {
+                i += 1;
+                let fmt = args.get(i).ok_or("missing value for --format")?;
+                match fmt.as_str() {
+                    "v3" | "LOOPEB03" => options.format_v4 = false,
+                    "v4" | "LOOPEB04" => options.format_v4 = true,
+                    other => return Err(format!("unsupported --format {other} (use v3 or v4)").into()),
+                }
             }
             other => inputs.push(PathBuf::from(other)),
         }
@@ -1004,6 +1066,150 @@ fn cmd_query(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     });
     serde_json::to_writer_pretty(io::stdout().lock(), &out)?;
     println!();
+    Ok(())
+}
+
+fn cmd_chat(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, Write};
+
+    let mut base_paths: Vec<String> = Vec::new();
+    let mut overlay_path: Option<String> = None;
+    let mut epar_val = 3.5_f64;
+    let mut gpar_val = 8.0_f64;
+    let mut lpar_str = "6".to_string();
+    let mut max_hops = 4_usize;
+    let mut threshold = 0.25_f32;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                i += 1;
+                base_paths.push(args.get(i).ok_or("missing --db path")?.clone());
+            }
+            "--overlay" => {
+                i += 1;
+                overlay_path = Some(args.get(i).ok_or("missing --overlay path")?.clone());
+            }
+            "--epar" => {
+                i += 1;
+                epar_val = args.get(i).ok_or("missing --epar")?.parse()?;
+            }
+            "--gpar" => {
+                i += 1;
+                gpar_val = args.get(i).ok_or("missing --gpar")?.parse()?;
+            }
+            "--lpar" => {
+                i += 1;
+                lpar_str = args.get(i).ok_or("missing --lpar")?.clone();
+            }
+            "--hops" => {
+                i += 1;
+                max_hops = args.get(i).ok_or("missing --hops")?.parse()?;
+            }
+            "--threshold" => {
+                i += 1;
+                threshold = args.get(i).ok_or("missing --threshold")?.parse()?;
+            }
+            other => base_paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    if base_paths.is_empty() && overlay_path.is_none() {
+        return Err("provide at least one --db BASE.loope or --overlay OVERLAY.loope".into());
+    }
+
+    let t_open = Instant::now();
+    let mut bank = MemoryBank::default();
+    for (idx, spec) in base_paths.iter().enumerate() {
+        let trimmed = spec.trim();
+        let (explicit_lang, without_lang) = match trimmed.split_once(':') {
+            Some((tag, rest)) if MountLang::parse_tag(tag).is_some() => {
+                (MountLang::parse_tag(tag), rest.trim())
+            }
+            _ => (None, trimmed),
+        };
+        let (name, path_str) = match without_lang.split_once('=') {
+            Some((n, p)) if !n.trim().is_empty() => (n.trim().to_string(), p.trim()),
+            _ => (
+                db_display_name(Path::new(without_lang), &format!("base-{idx}")),
+                without_lang,
+            ),
+        };
+        let path = Path::new(path_str);
+        let lang = explicit_lang.unwrap_or_else(|| infer_lang_from_name(&name));
+        bank.mount_base_file_with_lang(name, path, lang)?;
+    }
+    if let Some(ov) = &overlay_path {
+        let path = Path::new(ov);
+        let name = db_display_name(path, "overlay");
+        bank.mount_overlay_file(name, path)?;
+    }
+    let mount_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+    let emotion_milli = (epar_val * 1000.0).round() as u16;
+    let params = make_parameters(emotion_milli, gpar_val)?;
+    let lpar: LPar = lpar_str.parse()?;
+    let config = GraphQueryConfig {
+        max_hops,
+        policy: ReevaluationPolicy {
+            min_similarity_threshold: threshold,
+            max_anchor_weight: 0.75,
+            style_weight: 0.25,
+        },
+        ..GraphQueryConfig::default()
+    };
+
+    eprintln!(
+        "LoopE Interactive Chat (Attention-Drip v2 + Bamboo-Drip + Espresso-Drip) | {} DBs mounted in {:.2}ms | commands: /reset, /exit",
+        bank.summary().len(),
+        mount_ms
+    );
+
+    let engine = GraphEngine::new(&bank);
+    let mut session = loope::graph_engine::DripSession::default();
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    loop {
+        print!("\n> ");
+        stdout.flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        let q = line.trim();
+        if q.is_empty() {
+            continue;
+        }
+        if matches!(q, "/exit" | "/quit" | "exit" | "quit") {
+            break;
+        }
+        if q == "/reset" {
+            session.reset();
+            println!("[session reset]");
+            continue;
+        }
+        let outcome = session.ask(&engine, q, &lpar, params, config);
+        let total_ms = outcome.entry_lookup_ms + outcome.drip_ms + outcome.payload_seek_ms;
+        let trace: Vec<String> = outcome
+            .steps
+            .iter()
+            .map(|s| format!("{}({})", s.decision, s.via))
+            .collect();
+        if outcome.status == "Output" {
+            println!("{}", outcome.assembled_text);
+        } else {
+            println!("[Break: 根拠または必須条件が不足しているため回答を保留しました]");
+        }
+        eprintln!(
+            "  [{:.2}ms | {} | {}]",
+            total_ms,
+            outcome.status,
+            trace.join(" -> ")
+        );
+    }
     Ok(())
 }
 

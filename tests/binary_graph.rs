@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use loope::compiler::{
-    BinaryGraphDb, BinaryPreLearner, CompileOptions, CrossLink, MemoryBank, MountLang, MountRole,
-    NodeKind, OverlayPostLearner, PostLearnInput, PreLearnInput, SourceItem,
+    BinaryGraphDb, BinaryPreLearner, CompileOptions, CrossLink, EdgeKind, MemoryBank, MountLang,
+    MountRole, NodeKind, OverlayPostLearner, PostLearnInput, PreLearnInput, SourceItem,
     compile_items_to_binary,
 };
 use loope::drip::ReevaluationPolicy;
@@ -990,4 +990,481 @@ fn two_word_ascii_query_bigram_does_not_bypass_unigram_entity_guard_and_nan_hype
     assert!(zero_hops.visited.is_empty());
 
     fs::remove_file(&db_path).unwrap();
+}
+
+fn dialogue_item(id: u64, prompt: &str, body: &str, group: &str) -> SourceItem {
+    SourceItem {
+        external_id: id,
+        kind: NodeKind::Dialogue,
+        title: prompt.into(),
+        body: body.into(),
+        prompt: prompt.into(),
+        entity_keys: Vec::new(),
+        link_keys: Vec::new(),
+        sequence_group: Some(group.into()),
+    }
+}
+
+#[test]
+fn dialogue_sequence_edge_kind_survives_shared_features() {
+    // 同じ会話の 2 ターンが語（guitar / chords）を共有していても、次ターンへのエッジは
+    // DialogueSequence のまま残る（特徴近接の種別で上書きされない）。
+    let mut items = vec![
+        dialogue_item(1, "How do I learn guitar chords?", "Start with three guitar chords.", "c1"),
+        dialogue_item(2, "Which guitar chords come first?", "G, C and D guitar chords first.", "c1"),
+    ];
+    for i in 0..6_u64 {
+        items.push(dialogue_item(
+            10 + i,
+            &format!("Tell me about topic {i} gardening soil"),
+            &format!("Gardening soil fact number {i}."),
+            &format!("g{i}"),
+        ));
+    }
+    let path = temp_path("dialogue-seq-kind", "loope");
+    compile_items_to_binary(items, &path, CompileOptions::default()).unwrap();
+    let db = BinaryGraphDb::open(&path).unwrap();
+    let node_of = |ext: u64| {
+        (0..db.node_count() as u32)
+            .find(|&n| db.node(n).unwrap().external_id == ext)
+            .unwrap()
+    };
+    let (first, second) = (node_of(1), node_of(2));
+    let edge = db
+        .edges_of(first)
+        .into_iter()
+        .find(|e| e.target == second)
+        .expect("first turn links to the next turn");
+    assert_eq!(edge.kind, EdgeKind::DialogueSequence);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn mount_rejects_db_whose_index_does_not_match_the_feature_extractor() {
+    let items: Vec<SourceItem> = (0..8_u64)
+        .map(|i| SourceItem {
+            external_id: i + 1,
+            kind: NodeKind::Concept,
+            title: format!("Sample title {i}"),
+            body: format!("Body text for sample {i} about rivers and mountains."),
+            prompt: String::new(),
+            entity_keys: Vec::new(),
+            link_keys: Vec::new(),
+            sequence_group: None,
+        })
+        .collect();
+    let path = temp_path("feature-self-check", "loope");
+    compile_items_to_binary(items, &path, CompileOptions::default()).unwrap();
+    let mut ok_bank = MemoryBank::default();
+    ok_bank
+        .mount_base_file_with_lang("ok", &path, MountLang::En)
+        .expect("a freshly compiled DB passes the index self-check");
+
+    // 索引のハッシュを書き換え、別の特徴抽出で作られた DB を模擬する
+    let mut bytes = fs::read(&path).unwrap();
+    let bucket_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let buckets_offset = u64::from_le_bytes(bytes[64..72].try_into().unwrap()) as usize;
+    for b in 0..bucket_count {
+        let at = buckets_offset + b * 20;
+        for byte in &mut bytes[at..at + 8] {
+            *byte ^= 0x5A;
+        }
+    }
+    fs::write(&path, &bytes).unwrap();
+    let mut bank = MemoryBank::default();
+    let err = bank
+        .mount_base_file_with_lang("stale", &path, MountLang::En)
+        .expect_err("a DB built by another feature extractor must not mount silently");
+    assert!(err.to_string().contains("incompatible"), "{err}");
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn loopeb04_qkv_residual_multi_hop_and_reproducibility_end_to_end() {
+    let make_items = || {
+        vec![
+            SourceItem {
+                external_id: 1,
+                kind: NodeKind::Concept,
+                title: "富士山 標高 火山".into(),
+                body: "富士山の標高は3776mで、日本の代表的な活火山です。".into(),
+                prompt: String::new(),
+                entity_keys: vec!["cat:地理/山岳".into()],
+                link_keys: vec!["富士山".into()],
+                sequence_group: None,
+            },
+            SourceItem {
+                external_id: 2,
+                kind: NodeKind::Concept,
+                title: "量子コンピュータ 量子ビット 仕組み".into(),
+                body: "量子コンピュータは量子ビットの重ね合わせと量子もつれを利用して並列計算を行います。".into(),
+                prompt: String::new(),
+                entity_keys: vec!["cat:科学/計算機".into()],
+                link_keys: vec!["量子コンピュータ".into()],
+                sequence_group: None,
+            },
+            SourceItem {
+                external_id: 3,
+                kind: NodeKind::Concept,
+                title: "桜 開花 季節".into(),
+                body: "日本の桜は春に開花し、花見の文化として親しまれています。".into(),
+                prompt: String::new(),
+                entity_keys: vec!["cat:自然/植物".into()],
+                link_keys: vec!["桜".into()],
+                sequence_group: None,
+            },
+            SourceItem {
+                external_id: 4,
+                kind: NodeKind::Concept,
+                title: "太平洋 海洋 面積".into(),
+                body: "太平洋は地球上で最大の海洋であり、約1.6億平方キロメートルの面積を持ちます。".into(),
+                prompt: String::new(),
+                entity_keys: vec!["cat:地理/海洋".into()],
+                link_keys: vec!["太平洋".into()],
+                sequence_group: None,
+            },
+        ]
+    };
+
+    let path1 = temp_path("v4-e2e-1", "loope");
+    let path2 = temp_path("v4-e2e-2", "loope");
+    let opts = CompileOptions {
+        dimensions: 256,
+        format_v4: true,
+        ..CompileOptions::default()
+    };
+    let rep1 = compile_items_to_binary(make_items(), &path1, opts).unwrap();
+    compile_items_to_binary(make_items(), &path2, opts).unwrap();
+    assert_eq!(rep1.format, "LOOPEB04");
+    assert_eq!(
+        fs::read(&path1).unwrap(),
+        fs::read(&path2).unwrap(),
+        "LOOPEB04 builds must be bit-for-bit reproducible"
+    );
+
+    let db = BinaryGraphDb::open(&path1).unwrap();
+    assert!(db.is_v4());
+    assert!(db.v4_metadata().is_some());
+    let (kv_k, kv_v) = db.key_value_vectors(0).unwrap();
+    assert_eq!(kv_k.len(), 256);
+    assert_eq!(kv_v.len(), 256);
+
+    let mut bank = MemoryBank::with_dimensions(256).unwrap();
+    bank.mount_base_file_with_lang("v4-ja", &path1, MountLang::Ja)
+        .unwrap();
+    let engine = GraphEngine::new(&bank);
+
+    // 1. 単一質問: 1 ステップで富士山を Emit し残差充足で即終了
+    let single = engine.run(
+        "富士山 標高",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(single.status, "Output");
+    assert!(single.assembled_text.contains("3776m"));
+    assert_eq!(single.visited.len(), 1);
+
+    // 2. 複合質問: Step 1 (entry-qkv-v2) -> Step 2 (residual-drip) で 2 つの相補知識を回収
+    let multi = engine.run(
+        "富士山 標高 量子コンピュータ 量子ビット",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 6.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(multi.status, "Output");
+    assert!(multi.visited.len() >= 2, "expected multi-hop residual drip, got {:?}", multi.steps);
+    assert!(multi.assembled_text.contains("3776m"));
+    assert!(multi.assembled_text.contains("量子ビット"));
+
+    // 3. 未知質問: 非 Softmax ゲートで Break
+    let unknown = engine.run(
+        "ゾルゲント星雲 大統領 2099",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(unknown.status, "Break");
+    assert!(unknown.assembled_text.is_empty());
+
+    fs::remove_file(&path1).unwrap();
+    fs::remove_file(&path2).unwrap();
+}
+
+#[test]
+fn loopeb04_multi_db_per_db_routing_and_single_question_residual_guard() {
+    // 粗大カテゴリ DB: クエリ語が別々のノードに分散しており、さらに flight attendant ロールプレイを持つ
+    let coarse_items = vec![
+        SourceItem {
+            external_id: 101,
+            kind: NodeKind::Concept,
+            title: "orbit gravity lunar crater astronomy".into(),
+            body: "Lunar craters are formed by meteoroid impacts.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:science/mixed".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 102,
+            kind: NodeKind::Concept,
+            title: "capacity geometry sphere equation".into(),
+            body: "The capacity of a sphere scales with the cube of radius.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:science/mixed".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 103,
+            kind: NodeKind::Dialogue,
+            title: "Can you pretend to be a flight attendant roleplay?".into(),
+            body: "Sure, welcome aboard the cabin as your flight attendant!".into(),
+            prompt: "Can you pretend to be a flight attendant roleplay?".into(),
+            entity_keys: vec!["cat:chat/roleplay".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 104,
+            kind: NodeKind::Dialogue,
+            title: "How does active listening improve team communication?".into(),
+            body: "Active listening builds trust by reflecting the speaker's words.".into(),
+            prompt: "How does active listening improve team communication?".into(),
+            entity_keys: vec!["cat:chat/skills".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+    ];
+
+    // 細粒度 QA DB: 1 ノードに正解がまとまっている
+    let fine_items = vec![
+        SourceItem {
+            external_id: 201,
+            kind: NodeKind::Concept,
+            title: "What is the name of the former Prime Minister of Iceland who worked as a cabin crew member?".into(),
+            body: "Jóhanna Sigurðardóttir".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:qa/politics".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 202,
+            kind: NodeKind::Concept,
+            title: "What is the lunar capacity of Earth's moon?".into(),
+            body: "2.1958e10 cubic kilometers".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:qa/astronomy".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 203,
+            kind: NodeKind::Concept,
+            title: "What is the capital of Norway?".into(),
+            body: "Oslo".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:qa/geography".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 204,
+            kind: NodeKind::Concept,
+            title: "What is the boiling point of water?".into(),
+            body: "100 degrees Celsius".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:qa/physics".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+    ];
+
+    let coarse_path = temp_path("v4-multidb-coarse", "loope");
+    let fine_path = temp_path("v4-multidb-fine", "loope");
+    let opts = CompileOptions {
+        dimensions: 256,
+        format_v4: true,
+        ..CompileOptions::default()
+    };
+    compile_items_to_binary(coarse_items, &coarse_path, opts.clone()).unwrap();
+    compile_items_to_binary(fine_items, &fine_path, opts).unwrap();
+
+    let mut bank = MemoryBank::with_dimensions(256).unwrap();
+    bank.mount_base_file_with_lang("coarse", &coarse_path, MountLang::En)
+        .unwrap();
+    bank.mount_base_file_with_lang("fine", &fine_path, MountLang::En)
+        .unwrap();
+    let engine = GraphEngine::new(&bank);
+
+    // 1. 粗大 DB 側で 2 語が別ノードに分散していても、細粒度 DB の正解カテゴリが飢餓にならず解決する
+    let moon = engine.run(
+        "What is the lunar capacity?",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(moon.status, "Output", "steps: {:?}", moon.steps);
+    assert!(moon.assembled_text.contains("2.1958e10"));
+
+    // 2. 単一質問の修飾節言い換え (cabin crew -> flight attendant) で別 DB のロールプレイを 2-hop 混入しない
+    let iceland = engine.run(
+        "Who was the former Prime Minister of Iceland who worked as a flight attendant?",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(iceland.status, "Output", "steps: {:?}", iceland.steps);
+    assert_eq!(
+        iceland.visited.len(),
+        1,
+        "single question must not over-fire hop 2: {:?}",
+        iceland.steps
+    );
+    assert!(iceland.assembled_text.contains("Jóhanna Sigurðardóttir"));
+    assert!(!iceland.assembled_text.contains("welcome aboard"));
+
+    // 3. 明示的な複合質問ではクロス DB の 2-hop 残差 Drip が確実に動作する
+    let compound = engine.run(
+        "Who was the former Prime Minister of Iceland and how does active listening improve team communication?",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 6.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(compound.status, "Output", "steps: {:?}", compound.steps);
+    assert!(
+        compound.visited.len() >= 2,
+        "compound query must trigger cross-DB residual drip: {:?}",
+        compound.steps
+    );
+    assert!(compound.assembled_text.contains("Jóhanna Sigurðardóttir"));
+    assert!(compound.assembled_text.contains("Active listening"));
+
+    fs::remove_file(&coarse_path).unwrap();
+    fs::remove_file(&fine_path).unwrap();
+}
+
+#[test]
+fn bamboo_and_espresso_drip_three_stage_pipeline_end_to_end() {
+    let bamboo_path = temp_path("v4-bamboo-methods", "loope");
+    let know_path = temp_path("v4-bamboo-know", "loope");
+    let opts = CompileOptions {
+        dimensions: 256,
+        format_v4: true,
+        ..CompileOptions::default()
+    };
+
+    // 1. Bamboo-Drip 手法 DB（標準公式シード）
+    compile_items_to_binary(
+        loope::bamboo_drip::builtin_formula_seed_items(),
+        &bamboo_path,
+        opts.clone(),
+    )
+    .unwrap();
+
+    // 2. 知識 DB（単一事実）
+    let know_items = vec![
+        SourceItem {
+            external_id: 501,
+            kind: NodeKind::Concept,
+            title: "What is the name of the former Prime Minister of Iceland?".into(),
+            body: "Jóhanna Sigurðardóttir was the former Prime Minister of Iceland.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:qa/politics".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+        SourceItem {
+            external_id: 502,
+            kind: NodeKind::Concept,
+            title: "What is the capital of Japan?".into(),
+            body: "Tokyo is the capital of Japan.".into(),
+            prompt: String::new(),
+            entity_keys: vec!["cat:qa/geography".into()],
+            link_keys: vec![],
+            sequence_group: None,
+        },
+    ];
+    compile_items_to_binary(know_items, &know_path, opts).unwrap();
+
+    let mut bank = MemoryBank::with_dimensions(256).unwrap();
+    bank.mount_base_file_with_lang("bamboo", &bamboo_path, MountLang::Any)
+        .unwrap();
+    bank.mount_base_file_with_lang("know", &know_path, MountLang::En)
+        .unwrap();
+    let engine = GraphEngine::new(&bank);
+
+    // (a) 日本語 Bamboo-Drip: 語順逆転でも単位ヒントで厳密計算
+    let wage = engine.run(
+        "45分働いて時給1800円のバイトはいくら稼げますか？",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(wage.status, "Output", "steps: {:?}", wage.steps);
+    assert!(wage.assembled_text.contains("1350"), "got: {}", wage.assembled_text);
+    assert!(wage.visited[0].via.starts_with("bamboo-drip:"));
+
+    // (b) 鹿威しゲート: 必須スロット（分）欠損時は推測せず Break
+    let missing = engine.run(
+        "時給1800円のバイトはいくら稼げますか？",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(missing.status, "Break", "steps: {:?}", missing.steps);
+    assert!(missing.assembled_text.is_empty());
+
+    // (c) 3段連携: Attention-Drip (知識 + Bamboo) -> Bamboo-Drip (CPU計算) -> Espresso-Drip (質問順整列＋統合)
+    let combo = engine.run(
+        "Who was the former Prime Minister of Iceland and how much do you earn at $18 per hour for 40 minutes of work?",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 6.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(combo.status, "Output", "steps: {:?}", combo.steps);
+    assert!(combo.assembled_text.contains("Jóhanna"), "got: {}", combo.assembled_text);
+    assert!(combo.assembled_text.contains("12"), "got: {}", combo.assembled_text);
+    assert!(
+        combo.assembled_text.find("Jóhanna").unwrap() < combo.assembled_text.find("12").unwrap(),
+        "Espresso-Drip should align output order to query order: {}",
+        combo.assembled_text
+    );
+    assert!(combo.steps.iter().any(|s| s.decision == "Espresso"));
+
+    // (d) DripSession マルチターン連続計算（条件差し替え ＋ 前結果への追加演算）
+    let mut session = loope::graph_engine::DripSession::default();
+    let t1 = session.ask(
+        &engine,
+        "元金100万円を年利5%で10年間複利運用するといくら？",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(t1.status, "Output");
+    assert!(t1.assembled_text.contains("1628894"));
+
+    let t2 = session.ask(
+        &engine,
+        "では20年間なら？",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(t2.status, "Output");
+    assert!(t2.assembled_text.contains("2653297"), "got: {}", t2.assembled_text);
+
+    let t3 = session.ask(
+        &engine,
+        "それの半分は？",
+        &"6".parse().unwrap(),
+        make_parameters(3_500, 7.0).unwrap(),
+        GraphQueryConfig::default(),
+    );
+    assert_eq!(t3.status, "Output");
+    assert!(t3.assembled_text.contains("1326648"), "got: {}", t3.assembled_text);
+
+    fs::remove_file(&bamboo_path).unwrap();
+    fs::remove_file(&know_path).unwrap();
 }
