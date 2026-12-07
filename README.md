@@ -2,11 +2,11 @@
 
 English · [日本語](docs/ja/README.md) · [繁體中文](docs/zh-Hant/README.md) · [Français](docs/fr/README.md) · [Español](docs/es/README.md) · [Русский](docs/ru/README.md)
 
-**LoopE (Loop Elevation)** is a pure-Rust, zero-GPU graph-memory inference engine built around conditional iteration without Softmax or brute-force Top-K scanning. It combines on-demand `LOOPEB04` binary graph databases, a **3-stage Drip pipeline (`Attention-Drip v2` + `Bamboo-Drip` + `Espresso-Drip`)**, multi-turn `DripSession` (`chat`), writable overlays (`INJECT`), and a **256-stage fail-closed interlocked safety gate** across Mount and every Drip stage.
+**LoopE (Loop Elevation)** is a graph-memory inference engine written in Rust. It runs on the CPU and answers from records stored in `.loope` files, using conditional iteration instead of Softmax or a full Top-K scan. With `LOOPEB04` databases, a query passes through a **3-stage Drip pipeline**: `Attention-Drip v2` finds evidence, `Bamboo-Drip` calculates, and `Espresso-Drip` condenses. When the evidence or a required number is missing, LoopE returns `Break` instead of guessing.
 
 ## Quick Start
 
-Install a current stable Rust toolchain with Cargo and Git. Cargo may need network access on the first build to fetch the locked dependencies.
+Install Git and a current stable Rust toolchain with Cargo. The first build may need network access to fetch the locked dependencies.
 
 ```sh
 git clone https://github.com/headache-omg/LoopE.git
@@ -14,58 +14,69 @@ cd LoopE
 cargo run --release --locked --bin loope-gui -- --port 8787
 ```
 
-1. Open [the local demo](http://127.0.0.1:8787) on the machine running the command. With no database arguments, the server uses bundled in-memory records. The current demo includes Japanese text and UI labels.
-2. Paste `LoopE とは何ですか？` into the query box and click **Run Drip**.
-3. Check the **Drip Step Trace** and **Visited Nodes (Lazy Seek)** panels to see the decisions and records behind the response.
+1. Open [the local demo](http://127.0.0.1:8787) on the same machine. The server listens on `127.0.0.1` only.
+2. Enter `LoopE とは何ですか？` ("What is LoopE?") and click **Run Drip**. The demo records and part of the UI are in Japanese.
+3. Check **Drip Step Trace** and **Visited Nodes (Lazy Seek)** to see the decisions and records behind the answer.
 
-Press Ctrl+C in the terminal to stop the server. If port 8787 is in use, pass a different port and use it in the browser URL. For your own dataset, see [Build and query your own memory](#build-and-query-your-own-memory).
+Press Ctrl+C to stop the server. If port 8787 is in use, pass another port. The demo holds two in-memory records and uses the earlier Attention-Drip path. To try the 3-stage pipeline, [build your own memory](#build-and-query-your-own-memory).
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    Source["JSQNL / GSM8K source"] --> Build["Compile / distill-bamboo (PreLearning)"]
-    Build --> Base["Read-only LOOPEB04 / LOOPEB03 base DBs"]
-    Notes["New records and cross-links"] --> Inject["Atomic Inject (PostLearning)"]
+    Source["JSQNL source"] --> Build["build (PreLearning)"]
+    Build --> Base["Read-only base DBs"]
+    Notes["New records and cross-links"] --> Inject["inject (PostLearning)"]
     Inject --> Overlay["Writable overlay DB"]
-    Base --> Mount["MemoryBank Mount (256-stage audit & seal)"]
+    Base --> Mount["MemoryBank: mount audit"]
     Overlay --> Mount
-    Query["CLI / chat / Web GUI query"] --> Gate["256-stage Query safety gate (DripGateProof)"]
-    Gate --> Route["Language routing & per-DB 2-level ICF routing"]
-    Gate --> Stop["Fail-closed Break"]
+    Query["CLI / chat / Web GUI"] --> Gate["256-stage query gate"]
+    Gate -->|Block| Stop["Break"]
+    Gate -->|Allow| Route["Language and category routing"]
     Mount --> Route
-    Route --> Drip["1. Attention-Drip v2 (Q/K/V, 4-head gate, residual k<=16)"]
-    Route --> Stop
-    Drip -->|Emit and continue within L-par| Drip
-    Drip -->|Finish / budget| Fetch["On-demand payload seek"]
-    Fetch --> Bamboo["2. Bamboo-Drip (CPU exact math + slot gate)"]
-    Bamboo --> Espresso["3. Espresso-Drip (sentence re-vector synthesis)"]
-    Espresso --> EmitGate["256-stage Emit verification"]
-    EmitGate --> Result["Result with status & Drip trace"]
-    EmitGate --> Stop
+    Route -->|not enough evidence| Stop
+    Route -->|LOOPEB04| V2["1. Attention-Drip v2"]
+    Route -->|no LOOPEB04| V1["Attention-Drip"]
+    V2 --> Bamboo["2. Bamboo-Drip<br/>method nodes only"]
+    Bamboo -->|missing number| Stop
+    Bamboo --> Espresso["3. Espresso-Drip<br/>two or more nodes"]
+    Espresso --> Emit["256-stage output check"]
+    V1 --> Emit
+    Emit --> Result["Answer and Drip trace"]
+    Emit -->|Block| Stop
 ```
 
 ### Core Design
 
-- **Shared vector dimension `D`**: All mounted databases share a configurable unquantized `f32` vector resolution `D` (default `256D`, any positive integer) rather than concatenating dimensions per asset.
-- **Multi-DB Mounting (`LOOPEB04` Base Memory + Atomic Overlay Memory)**:
-  - **Base DB (`PreLearning`)**: Read-only `LOOPEB04` / `LOOPEB03` binaries (backward-compatible with `LOOPEB02`) pre-compiled from `.jsqnl` sources. `LOOPEB04` adds a 192B self-describing header, unified 6B weighted postings, adjacent `[Key|Value]` vectors, balanced category caps (`<= 8,192`), and embedded DI polarity metadata while staying fully on-demand.
-  - **2-Level Category Partitioning & Per-DB ICF Routing**: Guarantees independent denominators and category quotas per mounted DB so coarse DBs never starve fine-grained DBs, returning `Break` immediately when evidence is insufficient.
-  - **Language-Tagged Mounts**: Mount multilingual DBs simultaneously via `--db ja:PATH` / `--db en:PATH` / `--db any:PATH` with automatic query-language routing.
-  - **Overlay DB (`PostLearning` / `INJECT`)**: Lightweight writable `.loope` overlay that appends new nodes and cross-links transactionally (rolling back in-memory state if disk persistence fails) without modifying read-only base DBs.
-- **3-Stage Drip Pipeline (`GraphEngine` / `DripSession`)**:
-  1. **Attention-Drip v2**: Q/K/V separation, structured 4-head non-Softmax gate (topic / intent / DI polarity / `E-par`), local `k <= 16` candidate cross-check, and residual-coverage multi-hop traversal across heterogeneous DBs in milliseconds.
-  2. **Bamboo-Drip**: Binds numbers and unit hints from queries into `@BAMBOO_V1` method nodes and executes exact CPU arithmetic + step-by-step explanations (fail-closed `Break` when required slots are missing). Includes `loope-compile distill-bamboo` for self-verified distillation from GSM8K.
-  3. **Espresso-Drip**: Re-vectorizes narrowed multi-node evidence at sentence level for residual selection, deduplication, query-order alignment, and deterministic synthesis.
-- **256-Stage Fail-Closed Interlocked Safety Gate**: Enforced end-to-end across `Compile`, `Inject`, `Mount`, `Query`, `DripV2`, `Bamboo`, `Espresso`, and `Emit` with chained cryptographic proofs (`DripGateProof`) and a runtime integrity canary.
+- **One shared dimension `D`**: all mounted databases use the same number of unquantized `f32` dimensions. The default is 256 and the valid range is 1 to 65,536.
+- **Base and overlay databases**:
+  - **Base (`PreLearning`)**: read-only files compiled from JSQNL. Nodes, vectors, edges and text are read from disk on demand. `LOOPEB04` has a 192-byte self-describing header, 6-byte weighted postings and adjacent `[Key|Value]` vectors. `LOOPEB03` and `LOOPEB02` can also be mounted.
+  - **Overlay (`PostLearning` / `INJECT`)**: a writable `.loope` file for new records and links to base records. Base files stay unchanged, and a failed save leaves the in-memory state as it was.
+- **Routing**: feature indexes and two-level categories narrow the search. With several `LOOPEB04` databases mounted, each one keeps its own share of the candidates.
+- **Language tags**: mount with `ja:`, `en:` or `any:`. Detection uses the script only: kana or Chinese characters select `ja`, ASCII letters select `en`, and anything else searches every database. Use `any:` for databases in other languages.
+- **3-stage Drip pipeline** (runs when at least one database eligible for the query is `LOOPEB04`):
+  1. **Attention-Drip v2** compares up to 16 local candidates using separate query, key and value vectors and four heads: topic, intent, DI polarity and `E-par` style. It then follows the parts of the query that are still uncovered. The polarity head needs a lexicon set through `LOOPE_POLARITY`.
+  2. **Bamboo-Drip** binds numbers and units from the query to a stored `@BAMBOO_V1` method, then runs deterministic `f64` arithmetic and explains the steps.
+  3. **Espresso-Drip** selects sentences from two or more nodes, removes repetition and follows the order of the query. It adds only fixed connecting phrases.
+- **256-stage safety gate**: a deterministic, rule-based filter for harmful content that covers `Compile`, `Inject`, `Mount`, `Query`, `DripV2`, `Bamboo`, `Espresso` and `Emit`. A blocked or incomplete check stops that step. `DripGateProof` links the mount, query and Drip checks to catch skipped stages. It is an integrity check, not cryptographic protection. The mount audit samples up to 24 records in large databases.
+
+### Parameters
+
+| Parameter | CLI default | Meaning |
+| --- | --- | --- |
+| `--epar` | `3.5` | Preferred expressive intensity, `0` to `10` in steps of `0.001` |
+| `--gpar` | `8.0` | How strongly to stay on the original topic, `0` to `10` |
+| `--lpar` | `6` | Iteration budget, a decimal integer of any size |
+| `--hops` | `4` | Upper limit on nodes followed within the `L-par` budget |
+| `--threshold` | `0.25` | Similarity threshold, `0` to `1` |
 
 ## How it relates to other approaches
 
 | Approach | Typical mechanism | Where LoopE differs or overlaps |
 | --- | --- | --- |
-| Transformer | Self-attention mixes token representations in a Transformer model. | LoopE uses graph records and conditional iteration (`Attention-Drip v2`) without Softmax or GPU weights. Comparing answer quality requires a task and output format both systems can support. |
-| Retrieval-augmented generation (RAG) | Retrieves external evidence and supplies it to a generator. Retriever implementations vary. | LoopE routes through on-demand external memory, executes exact CPU methods (`Bamboo-Drip`), and deterministically synthesizes multi-node evidence (`Espresso-Drip`). |
-| Graph search and reasoning | Traverses relations using a traversal policy, search algorithm or inference rules. | LoopE traverses a partitioned graph with Q/K/V residual coverage, category centroids, local neighborhoods, and overlay links under a strict `L-par` budget. |
+| Transformer | Self-attention mixes token representations using learned weights. | LoopE iterates over stored graph records without Softmax or learned neural weights. It does not generate free-form text, so comparing answer quality needs a task both can support. |
+| Retrieval-augmented generation (RAG) | Retrieves external evidence and passes it to a generator. | LoopE also retrieves external evidence, but builds the answer from stored text, calculation templates and fixed connecting phrases. |
+| Graph search and reasoning | Follows relations using a search algorithm or inference rules. | LoopE follows edges, nearby records and cross-links, guided by the uncovered parts of the query and limited by `L-par`. |
 
 ## Reproduce the benchmarks
 
@@ -75,10 +86,10 @@ cargo run --release --locked --example reachability
 cargo run --release --locked --example graph_query_bench
 ```
 
-- [Reachability](examples/reachability.rs) runs the same five directed graph cases with iteration limits of 1 and 4. It reports the resulting token and the number of evaluations for each case, including a dead end, a cycle and a goal beyond the budget.
-- [Graph query benchmark](examples/graph_query_bench.rs) compiles and mounts two one-record, language-tagged base databases at the default 256 dimensions. It checks the status and first emitted record ID for two known queries and checks for an empty `Break` on an unmatched query. It runs 50 warm-up rounds and 1,000 measured rounds of all three queries. It reports nearest-rank p50 and p95 wall-clock latency for `GraphEngine::run` in one process, including on-demand query reads and excluding build, mount, result assertions and HTTP overhead.
+- [Reachability](examples/reachability.rs) runs five small directed graphs with iteration limits of 1 and 4, including a dead end, a cycle and a goal beyond the limit.
+- [Graph query benchmark](examples/graph_query_bench.rs) mounts two one-record `LOOPEB03` databases and checks two known queries and one unmatched query. After 50 warm-up rounds, it times 1,000 rounds of all three. Build, mount and HTTP time are excluded.
 
-On Linux, use Python 3 to measure the benchmark process's peak RSS in KiB. This includes fixture compilation and mounting, warm-up and measured queries. It excludes Cargo and the Rust build.
+On Linux, this measures the peak memory of the benchmark process, including database compilation and mounting:
 
 ```sh
 cargo build --release --locked --example graph_query_bench
@@ -95,84 +106,106 @@ PYTHON
 
 ### Results
 
-Reproduced on x86-64 Linux in release mode at revision `d7c5d7f` (with the full 256-stage Mount/Drip safety interlock enabled and all 56 tests passing):
+Measured on x86-64 Linux in release mode with rustc 1.99.1 at revision `0bb6e4b`:
 
 | Workload | Result |
 | --- | --- |
-| Full test suite (`cargo test --locked --all-targets`) | **56 / 56 passed**, 0 warnings (includes `LOOPEB04`, 3-stage Drip, `DripSession`, 256-stage safety gate, and atomic import/overlay regression tests). |
-| Reachability (`--example reachability`) | Direct goal reached in 1 evaluation (limit 1 & 4); 3-hop goal reached in 3 evaluations (limit 4 only); dead end, cycle, and beyond-limit cases returned `None`. |
-| Warm graph queries (`--example graph_query_bench`, 3,000 timed queries) | All 3 fixtures matched expected status and record ID: **p50 47.71 µs**, **p95 89.90 µs**. |
-| Peak benchmark process RSS | **20,300 KiB**, including fixture compilation and mounting. |
+| Full test suite | **56 / 56 passed** |
+| Reachability | The direct goal took 1 evaluation. The 3-hop goal took 3 and needed limit 4. The other three cases returned `None`. |
+| Graph queries (3,000 timed) | **p50 48.73 µs**, **p95 71.95 µs** |
+| Peak process memory (RSS) | **18,092 KiB** |
+
+These timings cover very small `LOOPEB03` databases. They do not measure the 3-stage pipeline, large databases or answer quality.
 
 ## Build and query your own memory
 
-Replace `/path/to/dataset.jsqnl` with your JSQNL source. The `import` subcommand atomically converts supported datasets (`simpleqa`, `gsm8k`, `mmmlu`, `bpo`, `deepsearchqa`, `aqua`, `frontierscience`, `wmt24pp`, `longwriter`) to JSQNL, `distill-bamboo` distills self-verified CPU arithmetic methods from GSM8K, `supervise` produces teacher-supervised JSQNL, and `calibrate` tunes a compiler profile.
+JSQNL holds one JSON record per line. Lines starting with `--` are comments. Save this example as `dataset.jsqnl`:
+
+```json
+{"external_id":1,"kind":"Concept","category":"geology","title":"Volcano","prompt":"What is a volcano?","body":"A volcano is an opening in the crust where magma reaches the surface."}
+{"external_id":2,"kind":"Concept","category":"biology","title":"Photosynthesis","prompt":"What is photosynthesis?","body":"Photosynthesis is how plants turn light into chemical energy."}
+```
+
+**1. Build a base database.** Pass `--format v4`, because the default is `LOOPEB03`, which does not start the 3-stage pipeline.
 
 ```sh
-# Compile a read-only LOOPEB04 base DB (PreLearning)
-cargo run --release --bin loope-compile -- build \
-  --format v4 \
-  --output knowledge-v4.loope \
-  --dim 256 \
-  /path/to/dataset.jsqnl
+cargo run --release --locked --bin loope-compile -- build \
+  --format v4 --dim 256 --output knowledge-v4.loope dataset.jsqnl
+```
 
-# Distill & build a Bamboo-Drip CPU math method DB from GSM8K
-cargo run --release --bin loope-compile -- distill-bamboo \
-  --output bamboo.jsqnl \
-  --gsm8k /path/to/gsm8k_train.jsonl
-cargo run --release --bin loope-compile -- build \
-  --format v4 --output bamboo-v4.loope --dim 256 bamboo.jsqnl
+**2. Build a calculation database.** This writes 28 built-in formulas in Japanese and English. Add `--gsm8k /path/to/gsm8k_train.jsonl` to extract more methods from GSM8K. Only methods that reproduce the original answer are kept.
 
-# Dynamically inject into a writable overlay DB (PostLearning / INJECT)
-cargo run --release --bin loope-compile -- inject overlay.loope \
+```sh
+cargo run --release --locked --bin loope-compile -- distill-bamboo --output bamboo.jsqnl
+cargo run --release --locked --bin loope-compile -- build \
+  --format v4 --dim 256 --output bamboo-v4.loope bamboo.jsqnl
+```
+
+**3. Add a record to an overlay.** `--cross-link` takes the mounted database name and a node ID.
+
+```sh
+cargo run --release --locked --bin loope-compile -- inject overlay.loope \
   --dim 256 \
   --title "Note" \
   --body "Knowledge appended to the overlay DB without modifying base DBs." \
   --cross-link knowledge-v4:0
+```
 
-# Query across mounted DBs without Top-K scanning
-cargo run --release --bin loope-compile -- query \
+**4. Run one query.** The result is JSON with the answer, the trace and timings.
+
+```sh
+cargo run --release --locked --bin loope-compile -- query \
   --db en:knowledge-v4.loope \
   --db any:bamboo-v4.loope \
   --overlay overlay.loope \
   --epar 3.5 --gpar 8.0 --lpar 6 \
   "volcano magma"
+```
 
-# Interactive multi-turn REPL (DripSession: Attention-Drip v2 + Bamboo-Drip + Espresso-Drip)
-cargo run --release --bin loope-compile -- chat \
+**5. Chat.** Try `What is the area of a circle with radius 5?`. Without the radius, it returns `Break`. The session remembers the last topic and calculation. `/reset` clears it and `/exit` quits.
+
+```sh
+cargo run --release --locked --bin loope-compile -- chat \
   --db en:knowledge-v4.loope \
   --db any:bamboo-v4.loope
+```
 
-# Inspect header metadata on demand
-cargo run --release --bin loope-compile -- info knowledge-v4.loope
+**6. Inspect a file or open the Web GUI.**
 
-# Launch Web GUI (pure Rust stdlib HTTP server)
-cargo run --release --bin loope-gui -- --port 8787 \
+```sh
+cargo run --release --locked --bin loope-compile -- info knowledge-v4.loope
+cargo run --release --locked --bin loope-gui -- --port 8787 \
   --db en:knowledge-v4.loope \
   --overlay overlay.loope
 ```
+
+Other commands:
+
+- `import` converts `simpleqa`, `gsm8k`, `mmmlu`, `bpo`, `deepsearchqa`, `aqua`, `frontierscience`, `wmt24pp` and `longwriter` datasets to JSQNL.
+- `supervise` labels records, and `calibrate` tunes a compiler profile. Both need an OpenAI-compatible model server, at `127.0.0.1:1234` by default.
 
 ## Modules
 
 | Module | Role |
 | --- | --- |
-| [`src/core.rs`](src/core.rs) | `LoopE`, `LoopDecision` (`Continue` / `Emit` / `Finish` / `Return` / `Break`), `SequenceExit` |
-| [`src/parameters.rs`](src/parameters.rs) | `EPar` (0.001-step integer), `GPar` (`0..=10`), `LPar` (arbitrary-precision decimal integer) |
+| [`src/core.rs`](src/core.rs) | `LoopE` loop control, `LoopDecision` (`Continue` / `Emit` / `Finish` / `Return` / `Break`), `SequenceExit` |
+| [`src/parameters.rs`](src/parameters.rs) | `EPar`, `GPar`, `LPar` |
 | [`src/learning.rs`](src/learning.rs) | `PreLearning` and `PostLearning` traits |
-| [`src/knowledge.rs`](src/knowledge.rs) | `KnowledgeRecord`, `LoopeDb`, `LoopeCodec`, `cosine_similarity`, `normalize_f32` |
-| [`src/drip.rs`](src/drip.rs) | `AttentionDrip`, `DripStages`, `ReevaluationPolicy`, `emotion_alignment` |
-| [`src/drip_v2.rs`](src/drip_v2.rs) | Attention-Drip v2 (Q/K/V separation, 4-head non-Softmax gate, residual coverage, local `k <= 16` cross-check) |
-| [`src/bamboo_drip.rs`](src/bamboo_drip.rs) | Bamboo-Drip (`@BAMBOO_V1` method DB, pure-Rust safe CPU evaluator, unit slot binding, GSM8K distiller) |
-| [`src/espresso_drip.rs`](src/espresso_drip.rs) | Espresso-Drip (sentence re-vectorization, residual selection, query-order alignment, deterministic synthesis) |
-| [`src/format_v4.rs`](src/format_v4.rs) | `LOOPEB04` 192B self-describing header, unified 6B weighted postings, embedded DI, compact payloads |
-| [`src/learn_opt.rs`](src/learn_opt.rs) | Learning optimizations (head/body split, deterministic stemming, DI-guarded compile-time synonym expansion) |
-| [`src/lexicon.rs`](src/lexicon.rs) | Compact binary lexicon loader for polarity/synonym tables |
-| [`src/polarity.rs`](src/polarity.rs) | DI polarity & negation observation (`--features unidic` optional via [`src/polarity_unidic.rs`](src/polarity_unidic.rs)) |
-| [`src/inference.rs`](src/inference.rs) | `DripVectorState` (fixed `anchor_vector` + evolving `current_vector`), `Inference` |
-| [`src/compiler.rs`](src/compiler.rs) | `LOOPEB04` / `LOOPEB03` compiler, on-demand `BinaryGraphDb`, atomic overlay `MemoryBank` with 256-stage mount seal |
-| [`src/graph_engine.rs`](src/graph_engine.rs) | Multi-DB 3-stage Drip inference engine (`GraphEngine`) and multi-turn `DripSession` |
-| [`src/safety.rs`](src/safety.rs) | 256-stage fail-closed interlocked safety gate, `DripGateProof`, and runtime self-check canary |
-| [`src/teacher.rs`](src/teacher.rs) | Iterative compiler calibration & teacher supervision (`CompilerProfile`, `supervise`) |
+| [`src/knowledge.rs`](src/knowledge.rs) | `KnowledgeRecord`, `LoopeDb`, `LoopeCodec`, vector helpers |
+| [`src/inference.rs`](src/inference.rs) | `Inference` and `DripVectorState` (fixed anchor vector and evolving current vector) |
+| [`src/drip.rs`](src/drip.rs) | `AttentionDrip`, `DripStages`, `ReevaluationPolicy` |
+| [`src/drip_v2.rs`](src/drip_v2.rs) | Attention-Drip v2: Q/K/V scoring, four heads, uncovered-query tracking |
+| [`src/bamboo_drip.rs`](src/bamboo_drip.rs) | Bamboo-Drip: number binding, arithmetic evaluator, built-in formulas, GSM8K extraction |
+| [`src/espresso_drip.rs`](src/espresso_drip.rs) | Espresso-Drip: sentence selection and deterministic synthesis |
+| [`src/compiler.rs`](src/compiler.rs) | Database compiler, on-demand `BinaryGraphDb`, `MemoryBank` with mount audit and overlays |
+| [`src/format_v4.rs`](src/format_v4.rs) | `LOOPEB04` layout, weighted postings, compact payloads |
+| [`src/graph_engine.rs`](src/graph_engine.rs) | `GraphEngine` and multi-turn `DripSession` |
+| [`src/safety.rs`](src/safety.rs) | 256-stage safety gate, `SafetySeal`, `DripGateProof`, self-check |
+| [`src/learn_opt.rs`](src/learn_opt.rs) | Optional indexing settings: heading/body split, stemming, synonym expansion |
+| [`src/lexicon.rs`](src/lexicon.rs) | Experimental vocabulary-map loader (`LOOPE_LEXICON`) |
+| [`src/polarity.rs`](src/polarity.rs) | Experimental DI polarity and negation checks (`LOOPE_POLARITY`) |
+| [`src/polarity_unidic.rs`](src/polarity_unidic.rs) | Japanese tokenizer for polarity checks (`--features unidic`) |
+| [`src/teacher.rs`](src/teacher.rs) | Record labeling and compiler calibration with a local model |
 
 ## License
 
