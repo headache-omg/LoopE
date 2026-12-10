@@ -1,0 +1,6 @@
+-- JSQNL: 1
+-- SCHEMA: topic (external_id INT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, category TEXT NOT NULL)
+{"external_id":1,"title":"カレー作り","body":"カレー作りでは、具材、辛さ、作り方が話題になる。","category":"料理/カレー"}
+-- SCHEMA: aspects (external_id INT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, category TEXT NOT NULL)
+{"external_id":2,"title":"カレーの具材","body":"じゃがいも、にんじん、玉ねぎなどを使う。肉や豆は好みに合わせて選べる。","category":"料理/カレー"}
+{"external_id":3,"title":"カレーの辛さ","body":"使う唐辛子の量やルーの種類で辛さが変わる。","category":"料理/カレー"}

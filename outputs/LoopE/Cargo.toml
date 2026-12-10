@@ -1,0 +1,21 @@
+[package]
+name = "loope"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+blake3 = { version = "1.8", features = ["rayon"] }
+lz4_flex = { version = "=0.14.0", default-features = false, features = ["std"] }
+memmap2 = "0.9"
+rayon = "1"
+tempfile = "3"
+zstd = "0.13"
+lindera = { version = "7.3.0", default-features = false, features = ["embed-unidic"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[features]
+# 実験: 打ち消し（polarity）の日本語の語の原形と否定の範囲を UniDic で決める（LOOPE_POLARITY_TOKENIZER=unidic）。
+# UniDic（BSD-3-Clause、約 200 MB）を実行ファイルに埋め込むので既定では入れない
+unidic = ["dep:lindera"]

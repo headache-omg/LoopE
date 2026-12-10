@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LoopE Chat</title>
+<style>
+:root{color-scheme:light;--paper:#faf9f5;--ink:#202e29;--muted:#606b63;--line:#d7dcd2;--pine:#245641;--side:#eff1e9;font:15px/1.6 "DM Sans","Noto Sans JP",system-ui,sans-serif;color:var(--ink);background:var(--paper)}
+*{box-sizing:border-box}body{margin:0}button,input,textarea{font:inherit;color:inherit}button,a{touch-action:manipulation}button{cursor:pointer}button:disabled{opacity:.55;cursor:wait}button:focus-visible,a:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid #478668;outline-offset:3px}
+.shell{display:grid;grid-template-columns:250px minmax(0,1fr);height:100dvh}.rail{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;gap:24px;padding:28px 17px;min-height:0}.brand{font-family:"Instrument Serif",Georgia,serif;font-size:31px;line-height:1;letter-spacing:-2px;display:flex;align-items:center;gap:10px}.mark{color:var(--pine);font:42px/.8 Georgia,serif;letter-spacing:-4px}.new{border:1px solid #b8c5b8;border-radius:10px;background:#fbfcf7;text-align:left;padding:9px 12px;font-weight:600}.plus{font-size:18px;padding-right:9px}.label{color:var(--muted);font-size:12px;margin:2px 9px 6px}.history{overflow:auto;flex:1}.history button{display:block;text-align:left;width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:none;border:0;padding:9px;border-radius:7px;font-size:13px}.history button:hover,.history button[aria-current=true]{background:#dde5d9}.studio{color:var(--pine);font-size:13px;text-decoration:none;margin:0 9px}.main{min-width:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto}.top{position:relative;display:flex;align-items:center;gap:10px;padding:15px clamp(16px,4vw,52px);border-bottom:1px solid var(--line);min-height:65px}.top h1{font-size:16px;letter-spacing:-.3px;margin:0}.db{margin-left:auto;color:var(--muted);font-size:12px}.settings,.menu{border:1px solid var(--line);border-radius:20px;background:transparent;padding:5px 12px;font-size:13px}.menu{display:none}.panel{position:absolute;z-index:2;top:55px;right:clamp(16px,4vw,52px);width:min(300px,90vw);padding:18px;background:white;border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 32px #22392719}.panel label{display:grid;grid-template-columns:1fr 80px;align-items:center;gap:12px;margin:8px 0;font-size:13px}.panel input{border:1px solid var(--line);border-radius:6px;width:100%;padding:3px 6px}.scroll{overflow:auto;min-height:0}.inner,.composer{max-width:830px;margin:auto;padding:0 clamp(16px,4vw,54px);width:100%}.empty{min-height:100%;display:grid;align-content:center;justify-items:start;padding-top:36px;padding-bottom:36px}.empty h2{font-family:"Instrument Serif","Yu Mincho",serif;font-size:clamp(29px,4vw,48px);font-weight:500;margin:17px 0 22px;letter-spacing:-.05em}.suggestions{display:flex;flex-wrap:wrap;gap:8px}.suggestions button{border:1px solid var(--line);background:transparent;border-radius:20px;font-size:13px;padding:6px 13px}.suggestions button:hover,.settings:hover{border-color:var(--pine)}.log{padding-top:24px;padding-bottom:24px}.turn{margin-bottom:26px}.question{margin-left:auto;width:fit-content;max-width:88%;background:#e4ece2;border-radius:16px 16px 3px 16px;padding:10px 16px;white-space:pre-wrap;overflow-wrap:anywhere}.author{font-weight:650;color:var(--pine);font-size:13px;margin:20px 0 5px}.reply{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.85}.quiet{color:var(--muted)}.composer{padding-top:10px;padding-bottom:clamp(14px,3vh,32px)}.box{background:white;border:1px solid #aebbae;border-radius:16px;display:flex;align-items:flex-end;padding:10px;gap:9px;box-shadow:0 3px 12px #26412f09}.box:focus-within{border-color:var(--pine)}.box textarea{flex:1;min-width:0;border:0;resize:vertical;padding:7px;line-height:1.5;background:transparent;max-height:24vh;min-height:42px}.box textarea:focus{outline:0}.send{background:var(--pine);color:white;border:0;border-radius:12px;width:42px;height:42px;font-size:22px}.notice{margin:5px 3px;color:#8a3e26;font-size:13px}.closeRail,.shade{display:none}[hidden]{display:none!important}
+@media(max-width:720px){.shell{grid-template-columns:1fr}.menu{display:block}.rail{display:none;position:fixed;z-index:5;inset:0 auto 0 0;width:min(280px,85vw)}body.nav .rail{display:flex}body.nav .shade{display:block;position:fixed;inset:0;z-index:4;background:#192b2445;border:0;width:100%;height:100%}.closeRail{display:block;position:absolute;top:26px;right:18px;border:0;background:none;font-size:18px}.db{max-width:36%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.top{gap:6px}.empty{align-content:center}.question{max-width:94%}}
+</style>
+<div class="shell">
+<aside class="rail" aria-label="会話履歴"><div class="brand"><span class="mark" aria-hidden="true">∞</span>LoopE</div><button class="closeRail" aria-label="履歴を閉じる">×</button><button id="new" class="new"><span class="plus">＋</span>新しい会話</button><section class="history"><div class="label">会話履歴</div><div id="threads"></div></section><a class="studio" href="/">StudioでDBを管理 ↗</a></aside>
+<button class="shade" aria-label="履歴を閉じる"></button>
+<main class="main"><header class="top"><button class="menu" aria-label="会話履歴を開く">☰</button><h1>LoopE Chat</h1><span class="db" id="db">接続中…</span><button class="settings" id="settings" aria-expanded="false" aria-controls="panel">par 設定</button><div class="panel" id="panel" hidden><label>表現強度 · E-par<input id="emotion" type="number" min="0" max="10" step=".001" value="3.5" required></label><label>話題の重み · G-par<input id="gyro" type="number" min="0" max="10" step="any" value="8" required></label><label>反復枠 · L-par（最大32回）<input id="budget" inputmode="numeric" pattern="[0-9]+" value="6" required></label></div></header>
+<section class="scroll" id="scroll"><div class="empty inner" id="empty"><span class="mark" aria-hidden="true">∞</span><h2>何について話そう？</h2><div class="suggestions" id="suggestions"></div></div><div class="log inner" id="log" role="log" aria-live="polite" hidden></div></section>
+<form class="composer" id="form"><p id="notice" class="notice" role="alert" hidden></p><div class="box"><textarea id="message" rows="1" aria-label="メッセージ" placeholder="メッセージを入力…"></textarea><button id="send" class="send" type="submit" aria-label="送信" title="送信">↑</button></div></form></main></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let active='', rows=[], busy=false;
+function notice(text=''){$('notice').textContent=text;$('notice').hidden=!text}
+async function api(path,options){const r=await fetch(path,{cache:'no-store',...options});const v=await r.json();if(!r.ok)throw Error(v.error||r.statusText);return v}
+function element(tag,cls,text){const el=document.createElement(tag);el.className=cls;el.textContent=text;return el}
+function lock(value){busy=value;for(const el of document.querySelectorAll('#send,#new,#threads button,.suggestions button'))el.disabled=value}
+function closeRail(){document.body.classList.remove('nav')}
+function markActive(){for(const b of $('threads').children)b.setAttribute('aria-current',String(b.dataset.id===active))}
+function turnElement(r){
+ const turn=element('article','turn','');turn.append(element('div','question',r.prompt),element('div','author','LoopE'));
+ const hasAnswer=r.status==='Output'||(r.status==='DripCountExhausted'&&r.response.length>0);
+ const answer=hasAnswer?r.response:r.status==='DripCountExhausted'?'反復枠に達しました。':'回答に使える根拠が見つかりませんでした。';
+ turn.append(element('div',hasAnswer?'reply':'reply quiet',answer));return turn
+}
+function render(){
+ const log=$('log');log.replaceChildren();log.hidden=!rows.length;$('empty').hidden=!!rows.length;
+ for(const r of rows)log.append(turnElement(r));
+ $('scroll').scrollTop=$('scroll').scrollHeight;markActive();
+}
+function fresh(){active=crypto.randomUUID().replaceAll('-','');rows=[];history.replaceState(null,'',location.pathname);$('message').value='';notice();closeRail();render();$('message').focus()}
+async function list(){const items=await api('/api/chats');$('threads').replaceChildren();for(const t of items){const b=element('button','',t.title);b.dataset.id=t.id;b.title=t.title;b.onclick=()=>openChat(t.id);b.disabled=busy;$('threads').append(b)}markActive()}
+async function openChat(id){if(busy)return;lock(true);try{const data=await api('/api/chats/'+id);active=id;rows=data;history.replaceState(null,'','#'+id);$('message').value='';notice();closeRail();render()}catch(e){notice(e.message)}finally{lock(false)}}
+$('new').onclick=()=>{if(!busy)fresh()};document.querySelector('.menu').onclick=()=>document.body.classList.add('nav');for(const e of document.querySelectorAll('.shade,.closeRail'))e.onclick=closeRail;
+function panel(open){$('panel').hidden=!open;$('settings').setAttribute('aria-expanded',String(open))}
+$('settings').onclick=()=>panel($('panel').hidden);document.addEventListener('keydown',e=>{if(e.key==='Escape'){panel(false);closeRail()}});
+$('message').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing && e.keyCode!==229){e.preventDefault();$('form').requestSubmit()}});
+$('form').onsubmit=async e=>{e.preventDefault();if(busy)return;const q=$('message').value.trim();if(!q)return;
+ for(const id of ['emotion','gyro','budget']){if(!$(id).checkValidity()){panel(true);$(id).reportValidity();return}}
+ lock(true);notice();panel(false);$('send').textContent='…';const pending=element('article','turn','');pending.append(element('div','question',q),element('div','author','LoopE'),element('div','quiet','応答中…'));$('empty').hidden=true;$('log').hidden=false;$('log').append(pending);$('scroll').scrollTop=$('scroll').scrollHeight;
+ try{const data=await api('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:active,revision:rows.length,query:q,emotion_milli:Math.round(Number($('emotion').value)*1000),gyro:Number($('gyro').value),lpar:$('budget').value,min_similarity_threshold:.25,max_anchor_weight:.75,style_weight:.25,max_hops:32,locality_radius:2})});
+ rows.push(data.row);pending.replaceWith(turnElement(data.row));$('scroll').scrollTop=$('scroll').scrollHeight;if($('message').value.trim()===q)$('message').value='';history.replaceState(null,'','#'+active);await list()
+ }catch(err){render();notice(err.message)}finally{lock(false);$('send').textContent='↑';$('message').focus()}};
+(async()=>{const previous=location.hash.slice(1);fresh();lock(true);try{const status=await api('/api/status');const names=[...status.dbs.map(d=>d.name),...(status.golden_archives||[]).map(([name])=>name)];$('db').textContent=status.demo_mode?'デモDB':names.join(' · ');$('db').title=names.join(' · ');
+ const prompts=status.demo_mode?['LoopE とは何ですか？','追加記憶DB の仕組み']:names.includes('react')?['もう疲れたよ','こんにちは！']:[];
+ for(const s of prompts){const b=element('button','',s);b.onclick=()=>{$('message').value=s;$('message').focus()};$('suggestions').append(b)}
+ await list();lock(false);if(/^[0-9a-f]{32}$/.test(previous))await openChat(previous)
+ }catch(e){$('db').textContent='接続を確認';notice(e.message)}finally{lock(false)}})();
+</script></html>

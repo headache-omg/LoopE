@@ -1,0 +1,4 @@
+{"title":"Greeting","prompt":"Hello","examples":["hello","hi","hey","hello there","hi there","hey there","hello LoopE","hello, LoopE","hi LoopE","hi, LoopE","hey LoopE","hey, LoopE"],"replies":["Hello! What would you like to talk about?","Hi! How's it going?"],"activities":["chat","talk"],"invites_topic":[0]}
+{"title":"Morning greeting","prompt":"Good morning","examples":["good morning","good morning LoopE","good morning, LoopE"],"replies":["Good morning! How's your day going?","Good morning!"]}
+{"title":"Evening greeting","prompt":"Good evening","examples":["good evening","good evening LoopE","good evening, LoopE"],"replies":["Good evening! How was your day?","Good evening!"]}
+{"title":"Asking for clarification","role":"clarification","prompt":"What do you mean?","examples":["what do you mean","what was that","what the heck","what the hell","what the fuck","wtf"],"replies":["Did I misunderstand? What were you expecting?","Which part seemed off?"]}
